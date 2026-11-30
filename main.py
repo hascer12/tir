@@ -27,13 +27,18 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v18.3"
+VERSION = "v18.6"
 H_WEB = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36"}
+H_SRCH = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+    "Accept": "text/html,application/xhtml+xml",
+}
 H_API = {"User-Agent": "TirBrowser/18.2 (Android app)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_HOSTS = ("rutube.ru", "youtube.com", "youtu.be", "vk.com/video", "vkvideo.ru", "ok.ru/video")
-S = {"dark": True, "video_ext": False, "text": False}
+S = {"dark": True, "video_ext": True, "text": False, "ff": True}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
@@ -149,26 +154,32 @@ def wiki_search_cards(q, out_list):
 
 
 def web_one(name, url, params, sel, out):
-    r = http_get(url, params=params, headers=H_WEB, timeout=(4.0, 8.0))
-    if r is None or r.status_code != 200:
-        rep(name + ": " + ("нет ответа" if r is None else str(r.status_code)))
-        return
-    if BeautifulSoup is None:
-        rep(name + ": нет bs4")
-        return
-    soup = BeautifulSoup(r.text, "html.parser")
-    for a in soup.select(sel[0]) or soup.select(sel[1]):
-        u = html_mod.unescape(a.get("href", ""))
-        if "bing.com/ck/a" in u:
-            b = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u", [""])[0][2:]
-            try:
-                u = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode()
-            except Exception:
-                continue
-        t = a.get_text(" ", strip=True)
-        if len(out) < 6 and u.startswith("http") and t and "bing.com" not in get_domain(u) and not is_ad(u, t):
-            out.append({"src": name, "url": u, "title": t, "snip": ""})
-    rep("%s: %d, %d байт, %s" % (name, len(out), len(r.text), (soup.title.string if soup.title and soup.title.string else "")[:40]))
+    try:
+        r = http_get(url, params=params, headers=H_SRCH, timeout=(4.0, 8.0))
+        if r is None or r.status_code != 200:
+            rep(name + ": " + ("нет ответа" if r is None else str(r.status_code)))
+            return
+        if BeautifulSoup is None:
+            rep(name + ": нет bs4")
+            return
+        soup = BeautifulSoup(r.text, "html.parser")
+        for a in soup.select(sel[0]) or soup.select(sel[1]):
+            u = html_mod.unescape(a.get("href", ""))
+            if u.startswith("//"):
+                u = "https:" + u
+            if "bing.com/ck/a" in u:
+                b = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u", [""])[0][2:]
+                try:
+                    u = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode()
+                except Exception:
+                    continue
+            t = a.get_text(" ", strip=True)
+            dom = get_domain(u)
+            if len(out) < 6 and u.startswith("http") and t and "bing.com" not in dom and not is_ad(u, t):
+                out.append({"src": name, "url": u, "title": t, "snip": ""})
+        rep("%s: %d, %d байт, %s" % (name, len(out), len(r.text), (soup.title.string if soup.title and soup.title.string else "")[:40]))
+    except Exception as e:
+        rep(name + " ошибка: " + str(e)[:60])
 
 
 def load_page_text(url):
@@ -258,7 +269,9 @@ def build_ui(page: ft.Page):
     menu = ft.PopupMenuButton(icon=ft.Icons.MORE_VERT, icon_color="#FFFFFF", items=[
         ft.PopupMenuItem(text="◀ Назад по сайту", on_click=lambda e: web_back()),
         ft.PopupMenuItem(text="⟳ Обновить", on_click=lambda e: web_reload()),
-        ft.PopupMenuItem(text="🌐 В обычном браузере", on_click=lambda e: open_external()),
+        ft.PopupMenuItem(text="📄 Текст страницы", on_click=lambda e: show_text()),
+        ft.PopupMenuItem(text="🦊 В Firefox", on_click=lambda e: open_external("ff")),
+        ft.PopupMenuItem(text="🌐 В браузере по умолчанию", on_click=lambda e: open_external("default")),
         ft.PopupMenuItem(text="✖ Закрыть", on_click=lambda e: close_reader()),
     ])
     reader_view = ft.View("/reader", controls=[ft.SafeArea(ft.Stack([
@@ -275,12 +288,16 @@ def build_ui(page: ft.Page):
         r_spinner.visible = False
         page.update()
 
-    def open_external():
+    def open_external(mode="auto"):
         try:
-            if cur["url"]:
-                page.launch_url(cur["url"])
-        except Exception:
-            pass
+            if not cur["url"]:
+                return
+            use_ff = mode == "ff" or (mode == "auto" and S["ff"])
+            target = "firefox://open-url?url=" + urllib.parse.quote(cur["url"], safe="") if use_ff else cur["url"]
+            rep("Внешний: " + ("Firefox" if use_ff else "по умолчанию"))
+            page.launch_url(target)
+        except Exception as e:
+            rep("Внешний браузер: " + str(e)[:80])
 
     def web_back():
         try:
@@ -297,6 +314,12 @@ def build_ui(page: ft.Page):
         web_holder.visible = (m == "web")
         r_wrap.visible = (m == "text")
         page.update()
+
+    def show_text():
+        if not cur["url"]:
+            return
+        set_mode("text")
+        load_text()
 
     def load_text():
         if cur["text_loaded"]:
@@ -368,6 +391,7 @@ def build_ui(page: ft.Page):
             row("Тёмная тема", "dark"),
             row("Страницы как текст (вместо сайта)", "text"),
             row("Видеосайты (Rutube, YouTube) во внешнем браузере", "video_ext"),
+            row("Внешние ссылки через Firefox", "ff"),
             ft.TextButton("📋 Отчёт: JavaScript и поиск", on_click=lambda e: (page.close(dlg), open_report())),
         ], tight=True, width=300), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(dlg))])
         page.open(dlg)
@@ -404,8 +428,11 @@ def build_ui(page: ft.Page):
                 results.controls.append(T(m_ans, "text", 14, selectable=True))
             else:
                 ans, cw = {}, []
-                srcs = (("Bing", "https://www.bing.com/search", {"q": q, "setlang": "ru"}, ("li.b_algo h2 a[href]", "h2 a[href]")),)
-                outs = [[]]
+                srcs = (
+                    ("Mojeek", "https://www.mojeek.com/search", {"q": q}, ("a.title", "h2 a[href]")),
+                    ("Bing", "https://www.bing.com/search", {"q": q, "setlang": "ru"}, ("li.b_algo h2 a[href]", "h2 a[href]")),
+                )
+                outs = [[] for _ in srcs]
                 jobs = [lambda: wiki_summary(q, ans), lambda: wiki_search_cards(q, cw)] + [lambda s=s, o=o: web_one(*s, o) for s, o in zip(srcs, outs)]
                 ts = [threading.Thread(target=j, daemon=True) for j in jobs]
                 for t in ts:
@@ -423,7 +450,7 @@ def build_ui(page: ft.Page):
                         mixed.append(v)
                 if not mixed:
                     results.controls.append(T("Ничего не найдено.", "sub"))
-                for item in mixed[:10]:
+                for item in mixed[:12]:
                     render_card(item)
         except Exception:
             results.controls.append(T(traceback.format_exc(), "#F87171", 11, selectable=True))
