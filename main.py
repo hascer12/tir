@@ -27,7 +27,7 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v19.1"
+VERSION = "v19.2"
 H_WEB = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36"}
 H_SRCH = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -44,7 +44,7 @@ ENGINES = {
     "bing": ("Bing", "https://www.bing.com/search?q={q}"),
     "ddg": ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
 }
-# video_ext: режим "как в Firefox" только для видеосайтов; web_search: для всех сайтов и запросов
+# video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
 S = {"dark": True, "text": False, "video_ext": True, "web_search": False, "engine": "google"}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
@@ -52,6 +52,21 @@ PAL = {
 }
 HISTORY = ["Европейская норка", "100 долларов", "погода в Москве", "250 * 48"]
 VISITED = []
+TABS = []
+_ID = [0]
+
+# Скрипт: ссылки "в новом окне" открываем в этой же вкладке + встряска для ленивой подгрузки
+JS_FIX = ("(function(){try{if(window.__tir){return;}window.__tir=1;"
+          "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[target]'):null;"
+          "if(a){a.removeAttribute('target');}},true);"
+          "window.open=function(u){if(u){location.href=u;}return null;};"
+          "window.dispatchEvent(new Event('resize'));window.scrollBy(0,1);"
+          "setTimeout(function(){window.scrollBy(0,-1);},60);}catch(x){}})();")
+
+
+def new_id():
+    _ID[0] += 1
+    return _ID[0]
 
 
 def http_get(url, params=None, headers=None, timeout=(3.0, 6.0)):
@@ -207,13 +222,18 @@ def load_page_text(url):
     return plain[:8000] if len(plain) > 60 else "Текст скрыт сайтом от прямого чтения."
 
 
-def make_webview(url, on_start, on_end):
+def make_webview(url, on_start, on_end, on_url=None, on_err=None):
     if WV_CLASS is None:
         rep("WebView: пакета нет")
         return None
     ev = dict(on_page_started=on_start, on_page_ended=on_end)
     con = dict(ev, enable_javascript=True, on_console_message=lambda e: rep("JS РАБОТАЕТ: " + str(getattr(e, "message", e.data))[:50]))
-    for i, kw in enumerate((con, dict(ev, enable_javascript=True), ev, {})):
+    top = dict(con)
+    if on_url:
+        top["on_url_change"] = on_url
+    if on_err:
+        top["on_web_resource_error"] = on_err
+    for i, kw in enumerate((top, con, dict(ev, enable_javascript=True), ev, {})):
         try:
             w = WV_CLASS(url=url, expand=True, **kw)
             try:
@@ -237,13 +257,16 @@ def load_state(page):
         S.update(d.get("S", {}))
         HISTORY[:] = d.get("H", HISTORY)
         VISITED[:] = d.get("V", [])
+        TABS[:] = [dict(id=new_id(), title=str(t)[:40], url=u, sub=get_domain(u), wv=None) for t, u in d.get("T", [])[:60]]
     except Exception:
         pass
 
 
 def save_state(page):
     try:
-        page.client_storage.set("tir3", json.dumps({"S": S, "H": HISTORY[:12], "V": VISITED[:50]}))
+        page.client_storage.set("tir3", json.dumps({
+            "S": S, "H": HISTORY[:12], "V": VISITED[:50],
+            "T": [[t["title"], t["url"]] for t in TABS[:60]]}))
     except Exception:
         pass
 
@@ -262,7 +285,7 @@ def build_ui(page: ft.Page):
     page.theme_mode = ft.ThemeMode.DARK if S["dark"] else ft.ThemeMode.LIGHT
     page.padding = ft.padding.only(left=10, top=36, right=10, bottom=10)
     del page.views[1:]
-    cur = {"url": "", "title": "", "wv": None, "text_loaded": False}
+    cur = {"url": "", "title": "", "wv": None, "text_loaded": False, "tab": None, "tabs_view": None, "js_logged": False}
     if S.get("engine") not in ENGINES:
         S["engine"] = "google"
 
@@ -271,8 +294,10 @@ def build_ui(page: ft.Page):
     status = T("Готов", "sub")
     results = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True, spacing=8)
     chip = ft.Row([], wrap=True, spacing=8)
+    count_btn = ft.OutlinedButton(str(len(TABS)), on_click=lambda e: open_tabs(), style=ft.ButtonStyle(color=P("text")))
     page.add(ft.Column([
         ft.Row([T("🌐 Tir Browser " + VERSION, "text", 16, weight=ft.FontWeight.BOLD, expand=True),
+                count_btn,
                 ft.IconButton(ft.Icons.SETTINGS, icon_color=P("sub"), on_click=lambda e: open_settings())]),
         ft.Row([ent, B("НАЙТИ", lambda: run_search(), "#3B82F6", "#FFFFFF")]),
         chip, ft.Row([spinner, status], spacing=8), results,
@@ -282,27 +307,71 @@ def build_ui(page: ft.Page):
     r_body = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True, spacing=10)
     r_wrap = ft.Container(r_body, expand=True, visible=False, padding=ft.padding.only(left=12, right=12, top=56, bottom=12))
     web_holder = ft.Container(expand=True)
+    reader_cnt = ft.TextButton(str(len(TABS)), style=ft.ButtonStyle(color="#FFFFFF"), on_click=lambda e: open_tabs())
     menu = ft.PopupMenuButton(icon=ft.Icons.MORE_VERT, icon_color="#FFFFFF", items=[
         ft.PopupMenuItem(text="◀ Назад по сайту", on_click=lambda e: web_back()),
         ft.PopupMenuItem(text="⟳ Обновить", on_click=lambda e: web_reload()),
+        ft.PopupMenuItem(text="🗂 Вкладки", on_click=lambda e: open_tabs()),
+        ft.PopupMenuItem(text="➕ Новая вкладка", on_click=lambda e: go_home(True)),
         ft.PopupMenuItem(text="📄 Текст страницы", on_click=lambda e: show_text()),
         ft.PopupMenuItem(text="🦊 В Firefox", on_click=lambda e: open_external("ff")),
         ft.PopupMenuItem(text="🌐 В браузере по умолчанию", on_click=lambda e: open_external("default")),
-        ft.PopupMenuItem(text="✖ Закрыть", on_click=lambda e: close_reader()),
+        ft.PopupMenuItem(text="✖ Закрыть вкладку", on_click=lambda e: close_current()),
     ])
     reader_view = ft.View("/reader", controls=[ft.SafeArea(ft.Stack([
         web_holder, r_wrap, ft.Container(r_spinner, left=12, top=12),
+        ft.Container(reader_cnt, right=60, top=6, bgcolor="#88000000", border_radius=24),
         ft.Container(menu, right=6, top=6, bgcolor="#88000000", border_radius=24)], expand=True), expand=True)],
         padding=0, bgcolor=P("bg"))
-    page.on_view_pop = lambda e: close_reader()
+
+    def refresh_count():
+        count_btn.text = str(len(TABS))
+        reader_cnt.text = str(len(TABS))
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    def track(url):
+        t = cur["tab"]
+        if isinstance(url, str) and url.startswith("http") and t is not None:
+            t["url"] = url
+            t["sub"] = get_domain(url)
+            cur["url"] = url
 
     def on_start(e):
+        track(getattr(e, "data", None))
         r_spinner.visible = True
         page.update()
+
+    def on_url(e):
+        track(getattr(e, "url", None) or getattr(e, "data", None))
+
+    def on_err(e):
+        rep("Ошибка загрузки: " + str(getattr(e, "data", e))[:100])
+
+    def inject(wv):
+        for name in ("evaluate_javascript", "run_javascript"):
+            fn = getattr(wv, name, None)
+            if fn:
+                try:
+                    fn(JS_FIX)
+                    if not cur["js_logged"]:
+                        cur["js_logged"] = True
+                        rep("JS-вставка: " + name)
+                    return
+                except Exception as ex:
+                    rep("JS-вставка %s: %s" % (name, str(ex)[:60]))
+        if not cur["js_logged"]:
+            cur["js_logged"] = True
+            rep("JS-вставка: метода нет")
 
     def on_end(e):
         r_spinner.visible = False
         page.update()
+        wv = cur["wv"]
+        if wv is not None:
+            inject(wv)
 
     def open_external(mode="default"):
         try:
@@ -323,8 +392,8 @@ def build_ui(page: ft.Page):
             pass
 
     def web_reload():
-        if cur["url"]:
-            open_link(cur["url"], cur["title"], False)
+        if cur["tab"] is not None:
+            activate(cur["tab"])
 
     def set_mode(m):
         web_holder.visible = (m == "web")
@@ -359,25 +428,15 @@ def build_ui(page: ft.Page):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def close_reader():
-        web_holder.content = None
-        cur["wv"] = None
-        if reader_view in page.views:
-            page.views.remove(reader_view)
-        page.update()
-
-    def open_link(url, title="", record=True):
-        if not url.startswith("http"):
-            url = "https://" + url
-        cur.update(url=url, title=title, text_loaded=False)
-        if record:
-            VISITED[:] = [v for v in VISITED if v[1] != url]
-            VISITED.insert(0, [(title or get_domain(url))[:60], url])
-            del VISITED[50:]
-            save_state(page)
-        wv = None if S["text"] else make_webview(url, on_start, on_end)
-        r_body.controls.clear()
+    def activate(tab):
+        old = cur["tab"]
+        if old is not None and old is not tab:
+            old["wv"] = None
+        cur.update(tab=tab, url=tab["url"], title=tab["title"], text_loaded=False, js_logged=False)
+        wv = None if S["text"] else make_webview(tab["url"], on_start, on_end, on_url, on_err)
+        tab["wv"] = wv
         cur["wv"] = wv
+        r_body.controls.clear()
         web_holder.content = wv
         if reader_view not in page.views:
             page.views.append(reader_view)
@@ -388,9 +447,139 @@ def build_ui(page: ft.Page):
             set_mode("text")
             load_text()
 
-    def open_report():
-        d2 = ft.AlertDialog(title=ft.Text("Отчёт"), content=ft.Column([ft.Text("\n".join(REP) or "пусто: открой сайт или сделай поиск", selectable=True, size=12)], scroll=ft.ScrollMode.AUTO, width=320, height=380), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(d2))])
-        page.open(d2)
+    def hide_reader():
+        t = cur["tab"]
+        if t is not None:
+            t["wv"] = None
+        web_holder.content = None
+        cur.update(tab=None, wv=None, tabs_view=None)
+        save_state(page)
+        del page.views[1:]
+        page.update()
+
+    def go_home(focus=False):
+        hide_reader()
+        if focus:
+            try:
+                ent.focus()
+            except Exception:
+                pass
+
+    def close_current():
+        t = cur["tab"]
+        if t in TABS:
+            TABS.remove(t)
+        cur["tab"] = None
+        hide_reader()
+        refresh_count()
+
+    def open_link(url, title="", record=True):
+        if not url.startswith("http"):
+            url = "https://" + url
+        if record:
+            VISITED[:] = [v for v in VISITED if v[1] != url]
+            VISITED.insert(0, [(title or get_domain(url))[:60], url])
+            del VISITED[50:]
+        for t in TABS:
+            if t["url"] == url:
+                save_state(page)
+                activate(t)
+                return
+        tab = dict(id=new_id(), title=(title or get_domain(url))[:40], url=url, sub=get_domain(url), wv=None)
+        TABS.append(tab)
+        while len(TABS) > 60:
+            if TABS[0] is not cur["tab"]:
+                TABS.pop(0)
+            else:
+                TABS.pop(1)
+        save_state(page)
+        refresh_count()
+        activate(tab)
+
+    def open_tabs():
+        qs = {"v": ""}
+        grid = ft.GridView(expand=True, runs_count=2, child_aspect_ratio=0.95, spacing=10, run_spacing=10, padding=ft.padding.only(top=8, bottom=8))
+        cnt = ft.Text(str(len(TABS)), weight=ft.FontWeight.BOLD, color=P("text"), size=16)
+
+        def pick_tab(t):
+            if tabs_view in page.views:
+                page.views.remove(tabs_view)
+            cur["tabs_view"] = None
+            activate(t)
+
+        def close_t(t):
+            if t in TABS:
+                TABS.remove(t)
+            if cur["tab"] is t:
+                web_holder.content = None
+                cur.update(tab=None, wv=None)
+            save_state(page)
+            refresh_count()
+            render()
+
+        def close_all(e=None):
+            TABS.clear()
+            cur["tab"] = None
+            hide_reader()
+            refresh_count()
+
+        def new_tab(e=None):
+            go_home(True)
+
+        def card(t):
+            active = t is cur["tab"]
+            bg = "#3B82F6" if active else P("btn")
+            fg = "#FFFFFF" if active else P("text")
+            sub = "#DBEAFE" if active else P("sub")
+            head = ft.Row([
+                ft.Icon(ft.Icons.PUBLIC, size=18, color=fg),
+                ft.Text(t["title"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, size=13, color=fg, weight=ft.FontWeight.BOLD),
+                ft.IconButton(ft.Icons.CLOSE, icon_size=18, icon_color=fg, on_click=lambda e, tt=t: close_t(tt)),
+            ], spacing=4)
+            body = ft.Container(
+                ft.Column([ft.Text(t.get("sub") or get_domain(t["url"]), size=14, color=P("text"), weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER),
+                           ft.Text(t["url"][:70], size=10, color=P("sub"), max_lines=3, overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER)],
+                          alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                bgcolor=P("field"), border_radius=12, expand=True, padding=8)
+            return ft.Container(ft.Column([head, body], spacing=4, expand=True), bgcolor=bg, border_radius=18, padding=6, ink=True,
+                                on_click=lambda e, tt=t: pick_tab(tt))
+
+        def render():
+            q = qs["v"]
+            grid.controls = [card(t) for t in reversed(TABS) if not q or q in t["title"].lower() or q in t["url"].lower()]
+            cnt.value = str(len(TABS))
+            page.update()
+
+        search = ft.TextField(hint_text="Поиск по вкладкам", dense=True, border_radius=24, bgcolor=P("field"), color=P("text"),
+                              border_color=P("dim"), on_change=lambda e: (qs.update(v=(e.control.value or "").lower()), render()))
+        top = ft.Row([
+            ft.ElevatedButton("＋ Новая", on_click=new_tab, bgcolor="#3B82F6", color="#FFFFFF"),
+            ft.Container(cnt, padding=ft.padding.symmetric(horizontal=12, vertical=4), border=ft.border.all(2, P("text")), border_radius=10),
+            ft.Container(expand=True),
+            ft.IconButton(ft.Icons.DELETE_SWEEP, icon_color=P("sub"), tooltip="Закрыть все", on_click=close_all),
+        ])
+        tabs_view = ft.View("/tabs", controls=[ft.SafeArea(ft.Column([top, search, grid], expand=True), expand=True)],
+                            bgcolor=P("bg"), padding=ft.padding.only(left=10, right=10, top=8, bottom=0))
+        cur["tabs_view"] = tabs_view
+        page.views.append(tabs_view)
+        render()
+
+    def on_pop(e):
+        if len(page.views) <= 1:
+            return
+        top = page.views[-1]
+        if top is reader_view:
+            hide_reader()
+            return
+        page.views.pop()
+        if top is cur.get("tabs_view"):
+            cur["tabs_view"] = None
+            if cur["tab"] is None:
+                hide_reader()
+                return
+        page.update()
+
+    page.on_view_pop = on_pop
 
     def wipe_all():
         HISTORY.clear()
@@ -403,63 +592,76 @@ def build_ui(page: ft.Page):
         update_chips()
         rep("История стёрта")
 
-    def open_history():
-        def go(u, t):
-            def h(e):
-                page.close(hd)
-                open_link(u, t)
-            return h
-
-        def wipe(e):
-            wipe_all()
-            page.close(hd)
-
-        items = [ft.TextButton((t or get_domain(u))[:42], on_click=go(u, t)) for t, u in VISITED[:30]]
-        if not items:
-            items = [ft.Text("Пока пусто", size=14)]
-        hd = ft.AlertDialog(title=ft.Text("История"),
-                            content=ft.Column(items, scroll=ft.ScrollMode.AUTO, width=320, height=380, spacing=0),
-                            actions=[ft.TextButton("🗑 Стереть всё", on_click=wipe),
-                                     ft.TextButton("Закрыть", on_click=lambda e: page.close(hd))])
-        page.open(hd)
-
-    def open_engines():
-        def apply(e):
-            S["engine"] = grp.value or "google"
-            save_state(page)
-            page.close(ed)
+    def open_settings():
+        def back(e=None):
+            if st_view in page.views:
+                page.views.remove(st_view)
             page.update()
 
-        grp = ft.RadioGroup(
-            content=ft.Column([ft.Radio(value=k, label=ENGINES[k][0]) for k in ENGINES]),
-            value=S["engine"])
-        ed = ft.AlertDialog(title=ft.Text("Поисковик"), content=grp,
-                            actions=[ft.TextButton("Применить", on_click=apply)])
-        page.open(ed)
-
-    def open_settings():
-        def chg(key):
+        def tg(key):
             def h(e):
                 S[key] = e.control.value
                 save_state(page)
                 if key == "dark":
-                    page.close(dlg)
                     page.clean()
                     build_ui(page)
             return h
 
-        def row(label, key):
-            return ft.Row([ft.Switch(value=S[key], on_change=chg(key)), ft.Text(label, expand=True, size=14)])
-        dlg = ft.AlertDialog(title=ft.Text("Настройки"), content=ft.Column([
-            row("Тёмная тема", "dark"),
-            row("Страницы как текст (вместо сайта)", "text"),
-            row("🎬 Видеосайты: поисковик внутри Тира, как в Firefox (только видео)", "video_ext"),
-            row("🌍 Все сайты и запросы: поисковик внутри Тира, как в Firefox", "web_search"),
-            ft.TextButton("🔎 Поисковик: " + ENGINES[S["engine"]][0], on_click=lambda e: (page.close(dlg), open_engines())),
-            ft.TextButton("🕘 История", on_click=lambda e: (page.close(dlg), open_history())),
-            ft.TextButton("📋 Отчёт: JavaScript и поиск", on_click=lambda e: (page.close(dlg), open_report())),
-        ], tight=True, width=300, scroll=ft.ScrollMode.AUTO), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(dlg))])
-        page.open(dlg)
+        def sw(label, key, hint=""):
+            col = [ft.Row([ft.Switch(value=S[key], on_change=tg(key)), ft.Text(label, expand=True, size=15, color=P("text"))])]
+            if hint:
+                col.append(ft.Text(hint, size=11, color=P("sub")))
+            return ft.Column(col, spacing=0)
+
+        def sec(title):
+            return ft.Text(title, color=P("acc"), size=14, weight=ft.FontWeight.BOLD)
+
+        def on_engine(e):
+            S["engine"] = e.control.value or "google"
+            save_state(page)
+
+        def go_hist(u, t):
+            def h(e):
+                back()
+                open_link(u, t)
+            return h
+
+        def do_wipe(e):
+            wipe_all()
+            back()
+            open_settings()
+
+        engine_grp = ft.RadioGroup(
+            content=ft.Column([ft.Radio(value=k, label=ENGINES[k][0]) for k in ENGINES]),
+            value=S["engine"], on_change=on_engine)
+        hist_items = [ft.TextButton((t or get_domain(u))[:48], on_click=go_hist(u, t)) for t, u in VISITED[:15]]
+        if not hist_items:
+            hist_items = [T("Пока пусто", "sub", 13)]
+        items = [
+            sec("Внешний вид"),
+            sw("Тёмная тема", "dark"),
+            sw("Страницы как текст (вместо сайта)", "text"),
+            ft.Divider(color=P("dim")),
+            sec("Поиск и видео"),
+            sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
+            sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика во встроенном браузере"),
+            T("Поисковик", "text", 14),
+            engine_grp,
+            ft.Divider(color=P("dim")),
+            sec("История"),
+            ft.Column(hist_items, spacing=0),
+            ft.ElevatedButton("🗑 Стереть всё", on_click=do_wipe, bgcolor="#DC2626", color="#FFFFFF"),
+            ft.Divider(color=P("dim")),
+            ft.ExpansionTile(title=T("📋 Отчёт: JavaScript и поиск", "text", 14),
+                             controls=[ft.Text("\n".join(REP) or "пусто: открой сайт или сделай поиск", selectable=True, size=12, color=P("sub"))]),
+            T("Tir Browser " + VERSION, "dim", 11),
+        ]
+        st_view = ft.View("/settings", controls=[ft.ListView(items, expand=True, spacing=12, padding=16)],
+                          appbar=ft.AppBar(title=ft.Text("Настройки", color=P("text")), bgcolor=P("field"),
+                                           leading=ft.IconButton(ft.Icons.ARROW_BACK, icon_color=P("text"), on_click=back)),
+                          bgcolor=P("bg"), padding=0)
+        page.views.append(st_view)
+        page.update()
 
     def render_card(item):
         title, url, src = item["title"][:60], item["url"], item["src"]
