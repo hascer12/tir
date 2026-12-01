@@ -27,7 +27,7 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v18.6"
+VERSION = "v19.1"
 H_WEB = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36"}
 H_SRCH = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -37,13 +37,21 @@ H_SRCH = {
 H_API = {"User-Agent": "TirBrowser/18.2 (Android app)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
-VIDEO_HOSTS = ("rutube.ru", "youtube.com", "youtu.be", "vk.com/video", "vkvideo.ru", "ok.ru/video")
-S = {"dark": True, "video_ext": True, "text": False, "ff": True}
+VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
+ENGINES = {
+    "google": ("Google", "https://www.google.com/search?q={q}"),
+    "yandex": ("Яндекс", "https://yandex.ru/search/?text={q}"),
+    "bing": ("Bing", "https://www.bing.com/search?q={q}"),
+    "ddg": ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
+}
+# video_ext: режим "как в Firefox" только для видеосайтов; web_search: для всех сайтов и запросов
+S = {"dark": True, "text": False, "video_ext": True, "web_search": False, "engine": "google"}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
 }
 HISTORY = ["Европейская норка", "100 долларов", "погода в Москве", "250 * 48"]
+VISITED = []
 
 
 def http_get(url, params=None, headers=None, timeout=(3.0, 6.0)):
@@ -114,6 +122,11 @@ def try_math(q):
 
 def is_ad(u, t):
     return any(w in (str(u) + " " + str(t)).lower() for w in AD_WORDS)
+
+
+def is_video_query(q):
+    ql = q.lower()
+    return any(w in ql for w in VIDEO_WORDS)
 
 
 def extract_topic(q):
@@ -223,13 +236,14 @@ def load_state(page):
         d = json.loads(page.client_storage.get("tir3") or "{}")
         S.update(d.get("S", {}))
         HISTORY[:] = d.get("H", HISTORY)
+        VISITED[:] = d.get("V", [])
     except Exception:
         pass
 
 
 def save_state(page):
     try:
-        page.client_storage.set("tir3", json.dumps({"S": S, "H": HISTORY[:12]}))
+        page.client_storage.set("tir3", json.dumps({"S": S, "H": HISTORY[:12], "V": VISITED[:50]}))
     except Exception:
         pass
 
@@ -249,6 +263,8 @@ def build_ui(page: ft.Page):
     page.padding = ft.padding.only(left=10, top=36, right=10, bottom=10)
     del page.views[1:]
     cur = {"url": "", "title": "", "wv": None, "text_loaded": False}
+    if S.get("engine") not in ENGINES:
+        S["engine"] = "google"
 
     ent = ft.TextField(label="Запрос", bgcolor=P("field"), color=P("text"), border_color=P("dim"), focused_border_color="#3B82F6", expand=True, on_submit=lambda e: run_search())
     spinner = ft.ProgressRing(width=24, height=24, color=P("acc"), visible=False)
@@ -288,11 +304,11 @@ def build_ui(page: ft.Page):
         r_spinner.visible = False
         page.update()
 
-    def open_external(mode="auto"):
+    def open_external(mode="default"):
         try:
             if not cur["url"]:
                 return
-            use_ff = mode == "ff" or (mode == "auto" and S["ff"])
+            use_ff = mode == "ff"
             target = "firefox://open-url?url=" + urllib.parse.quote(cur["url"], safe="") if use_ff else cur["url"]
             rep("Внешний: " + ("Firefox" if use_ff else "по умолчанию"))
             page.launch_url(target)
@@ -308,7 +324,7 @@ def build_ui(page: ft.Page):
 
     def web_reload():
         if cur["url"]:
-            open_link(cur["url"], cur["title"])
+            open_link(cur["url"], cur["title"], False)
 
     def set_mode(m):
         web_holder.visible = (m == "web")
@@ -350,13 +366,15 @@ def build_ui(page: ft.Page):
             page.views.remove(reader_view)
         page.update()
 
-    def open_link(url, title=""):
+    def open_link(url, title="", record=True):
         if not url.startswith("http"):
             url = "https://" + url
         cur.update(url=url, title=title, text_loaded=False)
-        if S["video_ext"] and any(h in url for h in VIDEO_HOSTS):
-            open_external()
-            return
+        if record:
+            VISITED[:] = [v for v in VISITED if v[1] != url]
+            VISITED.insert(0, [(title or get_domain(url))[:60], url])
+            del VISITED[50:]
+            save_state(page)
         wv = None if S["text"] else make_webview(url, on_start, on_end)
         r_body.controls.clear()
         cur["wv"] = wv
@@ -374,6 +392,51 @@ def build_ui(page: ft.Page):
         d2 = ft.AlertDialog(title=ft.Text("Отчёт"), content=ft.Column([ft.Text("\n".join(REP) or "пусто: открой сайт или сделай поиск", selectable=True, size=12)], scroll=ft.ScrollMode.AUTO, width=320, height=380), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(d2))])
         page.open(d2)
 
+    def wipe_all():
+        HISTORY.clear()
+        VISITED.clear()
+        try:
+            SESSION.cookies.clear()
+        except Exception:
+            pass
+        save_state(page)
+        update_chips()
+        rep("История стёрта")
+
+    def open_history():
+        def go(u, t):
+            def h(e):
+                page.close(hd)
+                open_link(u, t)
+            return h
+
+        def wipe(e):
+            wipe_all()
+            page.close(hd)
+
+        items = [ft.TextButton((t or get_domain(u))[:42], on_click=go(u, t)) for t, u in VISITED[:30]]
+        if not items:
+            items = [ft.Text("Пока пусто", size=14)]
+        hd = ft.AlertDialog(title=ft.Text("История"),
+                            content=ft.Column(items, scroll=ft.ScrollMode.AUTO, width=320, height=380, spacing=0),
+                            actions=[ft.TextButton("🗑 Стереть всё", on_click=wipe),
+                                     ft.TextButton("Закрыть", on_click=lambda e: page.close(hd))])
+        page.open(hd)
+
+    def open_engines():
+        def apply(e):
+            S["engine"] = grp.value or "google"
+            save_state(page)
+            page.close(ed)
+            page.update()
+
+        grp = ft.RadioGroup(
+            content=ft.Column([ft.Radio(value=k, label=ENGINES[k][0]) for k in ENGINES]),
+            value=S["engine"])
+        ed = ft.AlertDialog(title=ft.Text("Поисковик"), content=grp,
+                            actions=[ft.TextButton("Применить", on_click=apply)])
+        page.open(ed)
+
     def open_settings():
         def chg(key):
             def h(e):
@@ -390,10 +453,12 @@ def build_ui(page: ft.Page):
         dlg = ft.AlertDialog(title=ft.Text("Настройки"), content=ft.Column([
             row("Тёмная тема", "dark"),
             row("Страницы как текст (вместо сайта)", "text"),
-            row("Видеосайты (Rutube, YouTube) во внешнем браузере", "video_ext"),
-            row("Внешние ссылки через Firefox", "ff"),
+            row("🎬 Видеосайты: поисковик внутри Тира, как в Firefox (только видео)", "video_ext"),
+            row("🌍 Все сайты и запросы: поисковик внутри Тира, как в Firefox", "web_search"),
+            ft.TextButton("🔎 Поисковик: " + ENGINES[S["engine"]][0], on_click=lambda e: (page.close(dlg), open_engines())),
+            ft.TextButton("🕘 История", on_click=lambda e: (page.close(dlg), open_history())),
             ft.TextButton("📋 Отчёт: JavaScript и поиск", on_click=lambda e: (page.close(dlg), open_report())),
-        ], tight=True, width=300), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(dlg))])
+        ], tight=True, width=300, scroll=ft.ScrollMode.AUTO), actions=[ft.TextButton("Закрыть", on_click=lambda e: page.close(dlg))])
         page.open(dlg)
 
     def render_card(item):
@@ -423,9 +488,16 @@ def build_ui(page: ft.Page):
         page.update()
         try:
             m_ans = try_math(q) or try_smart_tools(q) or try_weather(q)
+            use_engine = S["web_search"] or (S["video_ext"] and is_video_query(q))
             if m_ans:
                 results.controls.append(T("⚡ Ответ", "acc", 16, weight=ft.FontWeight.BOLD))
                 results.controls.append(T(m_ans, "text", 14, selectable=True))
+            elif use_engine:
+                spinner.visible = False
+                status.value = "Готов"
+                page.update()
+                open_link(ENGINES[S["engine"]][1].format(q=urllib.parse.quote(q)), q)
+                return
             else:
                 ans, cw = {}, []
                 srcs = (
