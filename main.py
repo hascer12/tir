@@ -27,7 +27,7 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v19.2"
+VERSION = "v19.5"
 H_WEB = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36"}
 H_SRCH = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -39,13 +39,21 @@ STOP_Q = ("когда", "где", "кто", "что", "как", "почему", 
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
 ENGINES = {
-    "google": ("Google", "https://www.google.com/search?q={q}"),
-    "yandex": ("Яндекс", "https://yandex.ru/search/?text={q}"),
-    "bing": ("Bing", "https://www.bing.com/search?q={q}"),
     "ddg": ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
+    "bing": ("Bing", "https://www.bing.com/search?q={q}"),
+    "brave": ("Brave Search", "https://search.brave.com/search?q={q}"),
+    "startpage": ("Startpage", "https://www.startpage.com/do/search?q={q}"),
+    "qwant": ("Qwant", "https://www.qwant.com/?q={q}"),
+    "mojeek": ("Mojeek (работает без JS)", "https://www.mojeek.com/search?q={q}"),
+    "google": ("Google (просит JS, лучше простая версия)", "https://www.google.com/search?q={q}"),
+    "yandex": ("Яндекс (проверка на робота)", "https://yandex.ru/search/?text={q}"),
+}
+# простая версия Google, которой JavaScript не нужен
+SIMPLE = {
+    "google": "https://www.google.com/search?q={q}&gbv=1",
 }
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
-S = {"dark": True, "text": False, "video_ext": True, "web_search": False, "engine": "google"}
+S = {"dark": True, "text": False, "video_ext": True, "web_search": False, "engine": "ddg", "adblock": True, "simple": True}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
@@ -63,10 +71,49 @@ JS_FIX = ("(function(){try{if(window.__tir){return;}window.__tir=1;"
           "window.dispatchEvent(new Event('resize'));window.scrollBy(0,1);"
           "setTimeout(function(){window.scrollBy(0,-1);},60);}catch(x){}})();")
 
+# Блокировщик рекламы: прячет известные рекламные блоки
+AD_CSS = ("ins.adsbygoogle,iframe[src*='doubleclick'],iframe[src*='googlesyndication'],iframe[src*='adfox'],"
+          "[id^='google_ads'],[id^='ad-'],[id^='ads-'],[id*='adfox'],[class~='ad'],[class~='ads'],[class~='advert'],"
+          "[class~='adsbygoogle'],[class*='adfox'],[class*='ad-banner'],[class*='ad-slot'],[class*='advertisement'],"
+          "[data-ad],[data-ad-slot],[aria-label='Реклама'],a[href*='googleadservices'],a[href*='doubleclick.net']"
+          "{display:none!important}")
+AD_JS = ("(function(){try{if(document.getElementById('__tir_css')){return;}var s=document.createElement('style');"
+         "s.id='__tir_css';s.textContent=" + json.dumps(AD_CSS) + ";(document.head||document.documentElement).appendChild(s);}catch(x){}})();")
+
+# Тестовая страница: покажет, работает ли JavaScript в WebView
+JS_TEST_HTML = ("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                "<body style='font-family:sans-serif;padding:24px'>"
+                "<h2 id='r' style='color:#dc2626'>JavaScript ВЫКЛЮЧЕН ❌</h2><p id='u' style='color:#555'></p>"
+                "<script>var r=document.getElementById('r');r.style.color='#16a34a';r.textContent='JavaScript работает ✅';"
+                "document.getElementById('u').textContent=navigator.userAgent;</script></body></html>")
+JS_TEST_URL = "data:text/html;charset=utf-8," + urllib.parse.quote(JS_TEST_HTML)
+
+# Диагностика WebView: открываем обычную страницу и выводим на неё список проверок
+DIAG_URL = "https://example.com/?tir-test=1"
+DIAG_JS = ("(function(){try{var L=[];function ok(n,v){L.push((v?'✅ ':'❌ ')+n);}"
+           "ok('JavaScript',true);"
+           "try{document.cookie='tt=1';ok('Куки',document.cookie.indexOf('tt=1')>=0);}catch(e){ok('Куки',false);}"
+           "try{localStorage.setItem('tt','1');ok('localStorage',localStorage.getItem('tt')==='1');}catch(e){ok('localStorage',false);}"
+           "try{sessionStorage.setItem('tt','1');ok('sessionStorage',true);}catch(e){ok('sessionStorage',false);}"
+           "ok('IndexedDB',!!window.indexedDB);ok('fetch',typeof fetch==='function');ok('Promise',typeof Promise==='function');"
+           "ok('WebAssembly',typeof WebAssembly==='object');ok('Service Worker',!!navigator.serviceWorker);"
+           "L.push('webdriver: '+navigator.webdriver);L.push('язык: '+navigator.language);"
+           "L.push('экран: '+screen.width+'x'+screen.height);L.push('UA: '+navigator.userAgent);"
+           "document.body.style.cssText='font-family:sans-serif;font-size:15px;padding:16px;background:#fff;color:#000';"
+           "document.body.innerHTML='<h3>Диагностика WebView</h3>'+L.join('<br>');}catch(x){document.title='diag error '+x;}})();")
+
 
 def new_id():
     _ID[0] += 1
     return _ID[0]
+
+
+def engine_url(q):
+    key = S.get("engine", "ddg")
+    if key not in ENGINES:
+        key = "ddg"
+    tpl = SIMPLE.get(key) if S.get("simple") else None
+    return (tpl or ENGINES[key][1]).format(q=urllib.parse.quote(q))
 
 
 def http_get(url, params=None, headers=None, timeout=(3.0, 6.0)):
@@ -150,6 +197,8 @@ def extract_topic(q):
 
 
 def get_domain(url):
+    if str(url).startswith("data:"):
+        return "проверка"
     return urllib.parse.urlparse(url).netloc or url[:30]
 
 
@@ -227,20 +276,31 @@ def make_webview(url, on_start, on_end, on_url=None, on_err=None):
         rep("WebView: пакета нет")
         return None
     ev = dict(on_page_started=on_start, on_page_ended=on_end)
-    con = dict(ev, enable_javascript=True, on_console_message=lambda e: rep("JS РАБОТАЕТ: " + str(getattr(e, "message", e.data))[:50]))
-    top = dict(con)
+    con = dict(ev, on_console_message=lambda e: rep("JS РАБОТАЕТ: " + str(getattr(e, "message", e.data))[:50]))
+    extra = {}
     if on_url:
-        top["on_url_change"] = on_url
+        extra["on_url_change"] = on_url
     if on_err:
-        top["on_web_resource_error"] = on_err
-    for i, kw in enumerate((top, con, dict(ev, enable_javascript=True), ev, {})):
+        extra["on_web_resource_error"] = on_err
+    tiers = []
+    # в разных версиях Flet параметр включения JavaScript называется по-разному
+    for js in ("enable_javascript", "javascript_enabled"):
+        tiers.append((js, dict(con, **extra, **{js: True})))
+        tiers.append((js, dict(con, **{js: True})))
+        tiers.append((js, dict(ev, **{js: True})))
+    tiers += [("НЕТ", con), ("НЕТ", ev), ("НЕТ", {})]
+    for i, (js, kw) in enumerate(tiers):
         try:
             w = WV_CLASS(url=url, expand=True, **kw)
-            try:
-                w.javascript_enabled = True
-            except Exception:
-                pass
-            rep("WebView %d: OK" % i)
+            if js == "НЕТ":
+                rep("ВНИМАНИЕ: параметр JS не найден, WebView без него (уровень %d)" % i)
+            else:
+                rep("WebView OK: JS через %s (уровень %d)" % (js, i))
+            for name in ("javascript_enabled", "enable_javascript"):
+                try:
+                    setattr(w, name, True)
+                except Exception:
+                    pass
             return w
         except Exception as e:
             rep("WebView %d: %s" % (i, str(e)[:70]))
@@ -287,7 +347,7 @@ def build_ui(page: ft.Page):
     del page.views[1:]
     cur = {"url": "", "title": "", "wv": None, "text_loaded": False, "tab": None, "tabs_view": None, "js_logged": False}
     if S.get("engine") not in ENGINES:
-        S["engine"] = "google"
+        S["engine"] = "ddg"
 
     ent = ft.TextField(label="Запрос", bgcolor=P("field"), color=P("text"), border_color=P("dim"), focused_border_color="#3B82F6", expand=True, on_submit=lambda e: run_search())
     spinner = ft.ProgressRing(width=24, height=24, color=P("acc"), visible=False)
@@ -351,11 +411,14 @@ def build_ui(page: ft.Page):
         rep("Ошибка загрузки: " + str(getattr(e, "data", e))[:100])
 
     def inject(wv):
+        code = JS_FIX + (AD_JS if S.get("adblock") else "")
+        if "tir-test=1" in str(cur["url"]):
+            code += DIAG_JS
         for name in ("evaluate_javascript", "run_javascript"):
             fn = getattr(wv, name, None)
             if fn:
                 try:
-                    fn(JS_FIX)
+                    fn(code)
                     if not cur["js_logged"]:
                         cur["js_logged"] = True
                         rep("JS-вставка: " + name)
@@ -474,7 +537,7 @@ def build_ui(page: ft.Page):
         refresh_count()
 
     def open_link(url, title="", record=True):
-        if not url.startswith("http"):
+        if not url.startswith(("http", "data:")):
             url = "https://" + url
         if record:
             VISITED[:] = [v for v in VISITED if v[1] != url]
@@ -530,7 +593,6 @@ def build_ui(page: ft.Page):
             active = t is cur["tab"]
             bg = "#3B82F6" if active else P("btn")
             fg = "#FFFFFF" if active else P("text")
-            sub = "#DBEAFE" if active else P("sub")
             head = ft.Row([
                 ft.Icon(ft.Icons.PUBLIC, size=18, color=fg),
                 ft.Text(t["title"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, size=13, color=fg, weight=ft.FontWeight.BOLD),
@@ -617,7 +679,7 @@ def build_ui(page: ft.Page):
             return ft.Text(title, color=P("acc"), size=14, weight=ft.FontWeight.BOLD)
 
         def on_engine(e):
-            S["engine"] = e.control.value or "google"
+            S["engine"] = e.control.value or "ddg"
             save_state(page)
 
         def go_hist(u, t):
@@ -625,6 +687,14 @@ def build_ui(page: ft.Page):
                 back()
                 open_link(u, t)
             return h
+
+        def go_test(e):
+            back()
+            open_link(JS_TEST_URL, "Проверка JS", False)
+
+        def go_diag(e):
+            back()
+            open_link(DIAG_URL, "Диагностика", False)
 
         def do_wipe(e):
             wipe_all()
@@ -642,11 +712,19 @@ def build_ui(page: ft.Page):
             sw("Тёмная тема", "dark"),
             sw("Страницы как текст (вместо сайта)", "text"),
             ft.Divider(color=P("dim")),
+            sec("Защита"),
+            sw("🛡 Блокировщик рекламы", "adblock", "Прячет баннеры на страницах. Рекламу внутри видео не убирает"),
+            ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
             sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика во встроенном браузере"),
+            sw("Простая версия Google (без JS)", "simple", "Google пишет «включите JavaScript»: включи, и откроется упрощённая версия"),
             T("Поисковик", "text", 14),
             engine_grp,
+            ft.Divider(color=P("dim")),
+            sec("Проверки"),
+            ft.ElevatedButton("🔬 Проверить JavaScript", on_click=go_test, bgcolor="#3B82F6", color="#FFFFFF"),
+            ft.ElevatedButton("🧪 Диагностика WebView", on_click=go_diag, bgcolor="#3B82F6", color="#FFFFFF"),
             ft.Divider(color=P("dim")),
             sec("История"),
             ft.Column(hist_items, spacing=0),
@@ -698,7 +776,7 @@ def build_ui(page: ft.Page):
                 spinner.visible = False
                 status.value = "Готов"
                 page.update()
-                open_link(ENGINES[S["engine"]][1].format(q=urllib.parse.quote(q)), q)
+                open_link(engine_url(q), q)
                 return
             else:
                 ans, cw = {}, []
