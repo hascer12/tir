@@ -10,6 +10,7 @@ except Exception:
     BeautifulSoup = None
 
 REP = []
+FLAGS = {}
 
 
 def rep(m):
@@ -27,7 +28,7 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v19.5"
+VERSION = "v19.6"
 H_WEB = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36"}
 H_SRCH = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -39,16 +40,16 @@ STOP_Q = ("когда", "где", "кто", "что", "как", "почему", 
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
 ENGINES = {
-    "ddg": ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
-    "bing": ("Bing", "https://www.bing.com/search?q={q}"),
-    "brave": ("Brave Search", "https://search.brave.com/search?q={q}"),
-    "startpage": ("Startpage", "https://www.startpage.com/do/search?q={q}"),
-    "qwant": ("Qwant", "https://www.qwant.com/?q={q}"),
-    "mojeek": ("Mojeek (работает без JS)", "https://www.mojeek.com/search?q={q}"),
-    "google": ("Google (просит JS, лучше простая версия)", "https://www.google.com/search?q={q}"),
-    "yandex": ("Яндекс (проверка на робота)", "https://yandex.ru/search/?text={q}"),
+    "ddg": ("DuckDuckGo (работает без JS)", "https://duckduckgo.com/?q={q}"),
+    "bing": ("Bing (работает без JS)", "https://www.bing.com/search?q={q}"),
+    "brave": ("Brave Search (нужен JS)", "https://search.brave.com/search?q={q}"),
+    "startpage": ("Startpage (нужен JS)", "https://www.startpage.com/do/search?q={q}"),
+    "qwant": ("Qwant (нужен JS)", "https://www.qwant.com/?q={q}"),
+    "mojeek": ("Mojeek (нужен JS)", "https://www.mojeek.com/search?q={q}"),
+    "google": ("Google (нужен JS)", "https://www.google.com/search?q={q}"),
+    "yandex": ("Яндекс (нужен JS)", "https://yandex.ru/search/?text={q}"),
 }
-# простая версия Google, которой JavaScript не нужен
+# упрощённая версия Google (с 2025 года тоже требует JS)
 SIMPLE = {
     "google": "https://www.google.com/search?q={q}&gbv=1",
 }
@@ -106,6 +107,18 @@ DIAG_JS = ("(function(){try{var L=[];function ok(n,v){L.push((v?'✅ ':'❌ ')+n
 def new_id():
     _ID[0] += 1
     return _ID[0]
+
+
+def log_versions():
+    try:
+        import importlib.metadata as md
+        for pkg in ("flet", "flet-webview", "flet-core", "flet-runtime"):
+            try:
+                rep("%s %s" % (pkg, md.version(pkg)))
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def engine_url(q):
@@ -301,10 +314,43 @@ def make_webview(url, on_start, on_end, on_url=None, on_err=None):
                     setattr(w, name, True)
                 except Exception:
                     pass
+            # дополнительно выставляем атрибуты напрямую (на случай другого имени в нашей версии Flet)
+            for name, val in (("javascriptEnabled", "true"), ("enableJavascript", "true"),
+                              ("enableJavaScript", "true"), ("javascriptMode", "unrestricted")):
+                try:
+                    w._set_attr(name, val)
+                except Exception:
+                    pass
+            if not FLAGS.get("names_logged"):
+                FLAGS["names_logged"] = True
+                try:
+                    names = [n for n in dir(w) if not n.startswith("_") and ("java" in n.lower() or "script" in n.lower())]
+                    rep("JS-имена: " + ",".join(names)[:140])
+                except Exception:
+                    pass
             return w
         except Exception as e:
             rep("WebView %d: %s" % (i, str(e)[:70]))
     return None
+
+
+def force_js(wv):
+    # если у WebView есть метод переключения режима JS, включаем его
+    fn = getattr(wv, "set_javascript_mode", None)
+    if not fn:
+        return
+    mode = getattr(getattr(_fwv, "JavaScriptMode", None), "UNRESTRICTED", None)
+    for m in (mode, "unrestricted"):
+        if m is None:
+            continue
+        try:
+            fn(m)
+            if not FLAGS.get("mode_logged"):
+                FLAGS["mode_logged"] = True
+                rep("set_javascript_mode: ок")
+            return
+        except Exception as ex:
+            rep("set_javascript_mode: " + str(ex)[:60])
 
 
 def P(k):
@@ -506,6 +552,10 @@ def build_ui(page: ft.Page):
         if wv is not None:
             r_spinner.visible = True
             set_mode("web")
+            try:
+                force_js(wv)
+            except Exception:
+                pass
         else:
             set_mode("text")
             load_text()
@@ -713,12 +763,12 @@ def build_ui(page: ft.Page):
             sw("Страницы как текст (вместо сайта)", "text"),
             ft.Divider(color=P("dim")),
             sec("Защита"),
-            sw("🛡 Блокировщик рекламы", "adblock", "Прячет баннеры на страницах. Рекламу внутри видео не убирает"),
+            sw("🛡 Блокировщик рекламы", "adblock", "Прячет баннеры на страницах (работает, только если включён JS). Рекламу внутри видео не убирает"),
             ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
             sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика во встроенном браузере"),
-            sw("Простая версия Google (без JS)", "simple", "Google пишет «включите JavaScript»: включи, и откроется упрощённая версия"),
+            sw("Простая версия Google", "simple", "Google с 2025 года требует JS даже в простом виде: поможет только когда JS заработает"),
             T("Поисковик", "text", 14),
             engine_grp,
             ft.Divider(color=P("dim")),
@@ -825,6 +875,7 @@ def build_ui(page: ft.Page):
 
 def main(page: ft.Page):
     try:
+        log_versions()
         load_state(page)
         build_ui(page)
     except Exception:
