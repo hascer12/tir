@@ -2,14 +2,6 @@ name: Build APK
 
 on:
   workflow_dispatch:
-    inputs:
-      target:
-        description: 'Что собрать: tir (обычный Тир) или jstest (тест JavaScript)'
-        type: choice
-        options:
-          - tir
-          - jstest
-        default: tir
 
 permissions:
   contents: write
@@ -17,120 +9,54 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
-      - name: Install GTK
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
 
-      # ===== Обычный Тир (как раньше) =====
-      - uses: subosito/flutter-action@v2
-        if: ${{ inputs.target != 'jstest' }}
-        with:
-          flutter-version: '3.24.0'
-          channel: 'stable'
-      - name: Accept licenses
-        if: ${{ inputs.target != 'jstest' }}
-        run: yes | flutter doctor --android-licenses || true
-      - name: Install flet
-        if: ${{ inputs.target != 'jstest' }}
-        run: pip install flet==0.28.3 flet-webview==0.1.0 requests beautifulsoup4
+      - name: Accept Android licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Install Flet
+        run: pip install "flet>=0.86.5" "flet-cli>=0.86.5"
+
       - name: Build APK
-        if: ${{ inputs.target != 'jstest' }}
-        run: flet build apk
+        run: flet build apk --yes
+
       - name: Find APK
         id: find
-        if: ${{ inputs.target != 'jstest' }}
         run: |
           APK=$(find build -name "*.apk" | head -1)
           echo "apk=$APK" >> $GITHUB_OUTPUT
-      - name: Delete old releases
-        if: ${{ inputs.target != 'jstest' }}
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const releases = await github.rest.repos.listReleases({owner: context.repo.owner, repo: context.repo.repo});
-            for (const r of releases.data) await github.rest.repos.deleteRelease({owner: context.repo.owner, repo: context.repo.repo, release_id: r.id});
+
       - name: Create Release
-        if: ${{ inputs.target != 'jstest' }}
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.find.outputs.apk }}
-          tag_name: v19.6
-          name: Tir Browser v19.6
+          tag_name: tir-build-${{ github.run_number }}
+          name: Tir Browser v20.0 (сборка ${{ github.run_number }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # ===== Тест JavaScript (отдельный проект, релиз js-test, старые релизы не трогает) =====
-      - name: Accept Android licenses (test)
-        if: ${{ inputs.target == 'jstest' }}
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-      - name: Create test project
-        if: ${{ inputs.target == 'jstest' }}
-        run: |
-          mkdir -p js_test
-          cat > js_test/pyproject.toml <<'EOF'
-          [project]
-          name = "jstest"
-          version = "0.0.1"
-          description = "JS test"
-          requires-python = ">=3.11"
-          dependencies = [
-              "flet>=0.86.5",
-              "flet-webview-all",
-          ]
-
-          [tool.flet]
-          org = "com.tirtest"
-          product = "JS Test"
-
-          [tool.flet.android.permission]
-          "android.permission.INTERNET" = true
-          EOF
-          cat > js_test/main.py <<'EOF'
-          import flet as ft
-          from flet_webview_all import FletWebviewAll
-
-
-          def main(page: ft.Page):
-              page.title = "JS Test"
-              page.add(
-                  FletWebviewAll(
-                      url="https://www.whatismybrowser.com/detect/is-javascript-enabled/",
-                      javascript_enabled=True,
-                      expand=True,
-                  )
-              )
-
-
-          ft.run(main)
-          EOF
-      - name: Install new flet (test)
-        if: ${{ inputs.target == 'jstest' }}
-        run: pip install "flet>=0.86.5" "flet-cli>=0.86.5"
-      - name: Build test APK
-        if: ${{ inputs.target == 'jstest' }}
-        working-directory: js_test
-        run: flet build apk --yes
-      - name: Find test APK
-        id: find_js
-        if: ${{ inputs.target == 'jstest' }}
-        run: |
-          APK=$(find js_test/build -name "*.apk" | head -1)
-          echo "apk=$APK" >> $GITHUB_OUTPUT
-      - name: Create test release
-        if: ${{ inputs.target == 'jstest' }}
-        uses: softprops/action-gh-release@v2
+      - name: Keep only 3 latest releases
+        uses: actions/github-script@v7
         with:
-          files: ${{ steps.find_js.outputs.apk }}
-          tag_name: js-test
-          name: JS Test (не Тир)
-          prerelease: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const rels = (await github.rest.repos.listReleases({owner, repo, per_page: 100})).data;
+            rels.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            for (const r of rels.slice(3)) {
+              await github.rest.repos.deleteRelease({owner, repo, release_id: r.id});
+              try {
+                await github.rest.git.deleteRef({owner, repo, ref: 'tags/' + r.tag_name});
+              } catch (e) {}
+            }
