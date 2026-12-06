@@ -1,14 +1,14 @@
 [project]
 name = "tir"
-version = "17.5"
+version = "20.0"
 description = "Tir Browser"
 requires-python = ">=3.11"
 dependencies = [
-    "flet==0.28.3",
-    "flet-webview==0.1.0",
+    "flet>=0.86.5",
+    "flet-webview-all",
     "requests",
     "beautifulsoup4",
 ]
 
-[tool.flet.flutter.pubspec.dependency_overrides]
-webview_flutter_android = "4.10.1"
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
