@@ -1,5 +1,4 @@
-import re, json, base64, threading, asyncio, urllib.parse, traceback
-import html as html_mod
+import re, json, threading, asyncio, urllib.parse, traceback
 import requests, urllib3
 import flet as ft
 
@@ -25,18 +24,17 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v20.0"
+VERSION = "v21.0"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_SRCH = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
-    "Accept": "text/html,application/xhtml+xml",
-}
-H_API = {"User-Agent": "TirBrowser/20.0 (Android app)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/21.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
+# на этих сайтах встроенный блокировщик рекламы не вмешивается (иначе ломаются плееры)
+AD_ALLOW = ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtube-nocookie.com",
+            "rutube.ru", "vk.com", "vkvideo.ru", "ok.ru"]
 ENGINES = {
     "ddg": ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
     "google": ("Google", "https://www.google.com/search?q={q}"),
@@ -49,13 +47,14 @@ ENGINES = {
 }
 JS_TEST_URL = "https://www.whatismybrowser.com/detect/is-javascript-enabled/"
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
-S = {"dark": True, "text": False, "video_ext": True, "web_search": False, "engine": "ddg", "adblock": True}
+S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
 }
 HISTORY = ["Европейская норка", "100 долларов", "погода в Москве", "250 * 48"]
 VISITED = []
+BOOKMARKS = []
 TABS = []
 _ID = [0]
 HOLD = {"page": None, "prefs": None}
@@ -163,10 +162,6 @@ def quick_answer(q):
     return try_math(q) or try_smart_tools(q) or try_weather(q)
 
 
-def is_ad(u, t):
-    return any(w in (str(u) + " " + str(t)).lower() for w in AD_WORDS)
-
-
 def is_video_query(q):
     ql = q.lower()
     return any(w in ql for w in VIDEO_WORDS)
@@ -199,65 +194,26 @@ def wiki_summary(q, out):
 
 def wiki_search_cards(q, out_list):
     try:
-        r = http_get("https://ru.wikipedia.org/w/api.php", params={"action": "query", "list": "search", "srsearch": extract_topic(q), "srlimit": 6, "format": "json", "utf8": 1}, headers=H_API)
+        r = http_get("https://ru.wikipedia.org/w/api.php", params={"action": "query", "list": "search", "srsearch": extract_topic(q), "srlimit": 8, "format": "json", "utf8": 1}, headers=H_API)
         items = r.json().get("query", {}).get("search", []) if r is not None and r.status_code == 200 else []
         for w in items:
             wt, ws = w.get("title", ""), clean_txt(w.get("snippet", ""))
-            out_list.append({"src": "Вики", "url": "https://ru.wikipedia.org/wiki/" + urllib.parse.quote(wt), "title": wt, "snip": ws})
+            out_list.append({"src": "Википедия", "url": "https://ru.wikipedia.org/wiki/" + urllib.parse.quote(wt), "title": wt, "snip": ws})
         rep("Вики: %d (ответ %s)" % (len(out_list), "нет" if r is None else r.status_code))
     except Exception as e:
         rep("Вики: " + str(e)[:50])
 
 
-def web_one(name, url, params, sel, out):
-    try:
-        r = http_get(url, params=params, headers=H_SRCH, timeout=(4.0, 8.0))
-        if r is None or r.status_code != 200:
-            rep(name + ": " + ("нет ответа" if r is None else str(r.status_code)))
-            return
-        if BeautifulSoup is None:
-            rep(name + ": нет bs4")
-            return
-        soup = BeautifulSoup(r.text, "html.parser")
-        for a in soup.select(sel[0]) or soup.select(sel[1]):
-            u = html_mod.unescape(a.get("href", ""))
-            if u.startswith("//"):
-                u = "https:" + u
-            if "bing.com/ck/a" in u:
-                b = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u", [""])[0][2:]
-                try:
-                    u = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode()
-                except Exception:
-                    continue
-            t = a.get_text(" ", strip=True)
-            dom = get_domain(u)
-            if len(out) < 6 and u.startswith("http") and t and "bing.com" not in dom and not is_ad(u, t):
-                out.append({"src": name, "url": u, "title": t, "snip": ""})
-        rep("%s: %d, %d байт, %s" % (name, len(out), len(r.text), (soup.title.string if soup.title and soup.title.string else "")[:40]))
-    except Exception as e:
-        rep(name + " ошибка: " + str(e)[:60])
-
-
 def search_cards(q):
-    # блокирующая часть поиска: выполняется в отдельном потоке
+    # блокирующая часть: выполняется в отдельном потоке. Только Википедия (официальный API)
     ans, cw = {}, []
-    srcs = (
-        ("Mojeek", "https://www.mojeek.com/search", {"q": q}, ("a.title", "h2 a[href]")),
-        ("Bing", "https://www.bing.com/search", {"q": q, "setlang": "ru"}, ("li.b_algo h2 a[href]", "h2 a[href]")),
-    )
-    outs = [[] for _ in srcs]
-    jobs = [lambda: wiki_summary(q, ans), lambda: wiki_search_cards(q, cw)] + [lambda s=s, o=o: web_one(*s, o) for s, o in zip(srcs, outs)]
-    ts = [threading.Thread(target=j, daemon=True) for j in jobs]
+    ts = [threading.Thread(target=lambda: wiki_summary(q, ans), daemon=True),
+          threading.Thread(target=lambda: wiki_search_cards(q, cw), daemon=True)]
     for t in ts:
         t.start()
     for t in ts:
         t.join(9.0)
-    mixed, seen = [], set()
-    for v in [x for grp in zip(*[o + [None] * 6 for o in outs]) for x in grp] + cw[:4]:
-        if v and v["url"] not in seen:
-            seen.add(v["url"])
-            mixed.append(v)
-    return {"answer": ans.get("answer", ""), "mixed": mixed[:12]}
+    return {"answer": ans.get("answer", ""), "mixed": cw[:8]}
 
 
 def load_page_text(url):
@@ -272,16 +228,17 @@ def load_page_text(url):
     return plain[:8000] if len(plain) > 60 else "Текст скрыт сайтом от прямого чтения."
 
 
-def make_webview(url, on_start, on_end, on_err):
+def make_webview(url, on_start, on_end, on_err, on_progress, desktop=False):
     if WV_CLASS is None:
         rep("WebView: пакета нет")
         return None
     try:
-        w = WV_CLASS(
-            url=url, expand=True, javascript_enabled=True, user_agent=UA_MOBILE,
-            ad_block_enabled=bool(S.get("adblock")),
-            on_page_started=on_start, on_page_finished=on_end, on_web_resource_error=on_err)
-        return w
+        return WV_CLASS(
+            url=url, expand=True, javascript_enabled=True,
+            user_agent=UA_DESKTOP if desktop else UA_MOBILE,
+            ad_block_enabled=bool(S.get("adblock")), ad_block_allowed_domains=AD_ALLOW,
+            on_page_started=on_start, on_page_finished=on_end,
+            on_web_resource_error=on_err, on_progress=on_progress)
     except Exception as e:
         rep("WebView: " + str(e)[:90])
     try:
@@ -302,7 +259,8 @@ async def load_state():
         S.update(d.get("S", {}))
         HISTORY[:] = d.get("H", HISTORY)
         VISITED[:] = d.get("V", [])
-        TABS[:] = [dict(id=new_id(), title=str(t)[:40], url=u, sub=get_domain(u), wv=None) for t, u in d.get("T", [])[:60]]
+        BOOKMARKS[:] = d.get("B", [])
+        TABS[:] = [dict(id=new_id(), title=str(t)[:40], url=u, sub=get_domain(u), wv=None, desktop=False) for t, u in d.get("T", [])[:60]]
     except Exception as e:
         rep("load_state: " + str(e)[:60])
 
@@ -310,7 +268,7 @@ async def load_state():
 async def _save_state():
     try:
         await HOLD["prefs"].set("tir3", json.dumps({
-            "S": S, "H": HISTORY[:12], "V": VISITED[:50],
+            "S": S, "H": HISTORY[:12], "V": VISITED[:50], "B": BOOKMARKS[:100],
             "T": [[t["title"], t["url"]] for t in TABS[:60]]}))
     except Exception as e:
         rep("save_state: " + str(e)[:60])
@@ -337,7 +295,7 @@ def build_ui(page: ft.Page):
     page.theme_mode = ft.ThemeMode.DARK if S["dark"] else ft.ThemeMode.LIGHT
     page.padding = ft.Padding.only(left=10, top=36, right=10, bottom=10)
     del page.views[1:]
-    cur = {"url": "", "title": "", "wv": None, "text_loaded": False, "tab": None, "tabs_view": None}
+    cur = {"url": "", "title": "", "wv": None, "text_loaded": False, "tab": None, "tabs_view": None, "addr_focus": False}
     if S.get("engine") not in ENGINES:
         S["engine"] = "ddg"
 
@@ -346,6 +304,7 @@ def build_ui(page: ft.Page):
     status = T("Готов", "sub")
     results = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True, spacing=8)
     chip = ft.Row([], wrap=True, spacing=8)
+    bm_row = ft.Row([], wrap=True, spacing=8)
     count_btn = ft.OutlinedButton(content=str(len(TABS)), on_click=lambda e: open_tabs(), style=ft.ButtonStyle(color=P("text")))
 
     async def search_click(e=None):
@@ -356,22 +315,53 @@ def build_ui(page: ft.Page):
                 count_btn,
                 ft.IconButton(icon=ft.Icons.SETTINGS, icon_color=P("sub"), on_click=lambda e: open_settings())]),
         ft.Row([ent, BTN("НАЙТИ", search_click, "#3B82F6", "#FFFFFF")]),
-        chip, ft.Row([spinner, status], spacing=8), results,
+        chip, bm_row, ft.Row([spinner, status], spacing=8), results,
     ], expand=True))
 
+    # ---------- панель браузера (как в Chrome) ----------
     r_spinner = ft.ProgressRing(width=20, height=20, color=P("acc"), visible=False)
     r_body = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True, spacing=10)
-    r_wrap = ft.Container(content=r_body, expand=True, visible=False, padding=ft.Padding.only(left=12, right=12, top=56, bottom=12))
+    r_wrap = ft.Container(content=r_body, expand=True, visible=False, padding=ft.Padding.only(left=12, right=12, top=12, bottom=12))
     web_holder = ft.Container(expand=True)
-    reader_cnt = ft.TextButton(content=str(len(TABS)), style=ft.ButtonStyle(color="#FFFFFF"), on_click=lambda e: open_tabs())
-    menu_btn = ft.IconButton(icon=ft.Icons.MORE_VERT, icon_color="#FFFFFF", on_click=lambda e: open_menu())
+    progress = ft.ProgressBar(value=0, height=3, color=P("acc"), bgcolor=P("field"), visible=False)
+
+    async def addr_submit(e=None):
+        navigate(addr.value or "")
+
+    def addr_focus(e=None):
+        cur["addr_focus"] = True
+
+    def addr_blur(e=None):
+        cur["addr_focus"] = False
+
+    addr = ft.TextField(
+        value="", dense=True, text_size=13, border_radius=20, bgcolor=P("bg"), color=P("text"),
+        border_color=P("dim"), focused_border_color="#3B82F6", expand=True,
+        content_padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+        on_submit=addr_submit, on_focus=addr_focus, on_blur=addr_blur)
+    reader_cnt = ft.TextButton(content=str(len(TABS)), style=ft.ButtonStyle(color=P("text")), on_click=lambda e: open_tabs())
+    toolbar = ft.Container(
+        content=ft.Row([
+            ft.IconButton(icon=ft.Icons.ARROW_BACK, icon_size=20, icon_color=P("text"), on_click=lambda e: page.run_task(smart_back)),
+            ft.IconButton(icon=ft.Icons.ARROW_FORWARD, icon_size=20, icon_color=P("text"), on_click=lambda e: page.run_task(web_forward)),
+            ft.IconButton(icon=ft.Icons.REFRESH, icon_size=20, icon_color=P("text"), on_click=lambda e: web_reload()),
+            addr, reader_cnt,
+            ft.IconButton(icon=ft.Icons.MORE_VERT, icon_size=20, icon_color=P("text"), on_click=lambda e: open_menu()),
+        ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        bgcolor=P("field"), padding=ft.Padding.symmetric(horizontal=2, vertical=2))
     reader_view = ft.View(
         route="/reader",
-        controls=[ft.SafeArea(content=ft.Stack(controls=[
-            web_holder, r_wrap, ft.Container(content=r_spinner, left=12, top=12),
-            ft.Container(content=reader_cnt, right=60, top=6, bgcolor="#88000000", border_radius=24),
-            ft.Container(content=menu_btn, right=6, top=6, bgcolor="#88000000", border_radius=24)], expand=True), expand=True)],
+        controls=[ft.SafeArea(content=ft.Column([
+            toolbar, progress,
+            ft.Stack(controls=[web_holder, r_wrap, ft.Container(content=r_spinner, left=12, top=12)], expand=True)],
+            spacing=0, expand=True), expand=True)],
         padding=0, bgcolor=P("bg"))
+
+    def snack(text):
+        try:
+            page.show_dialog(ft.SnackBar(content=ft.Text(text)))
+        except Exception:
+            pass
 
     def refresh_count():
         count_btn.content = str(len(TABS))
@@ -384,10 +374,18 @@ def build_ui(page: ft.Page):
             t["url"] = url
             t["sub"] = get_domain(url)
             cur["url"] = url
+            if not cur["addr_focus"]:
+                addr.value = url
 
     def on_start(e):
         track(getattr(e, "url", None))
         r_spinner.visible = True
+        page.update()
+
+    def on_progress(e):
+        p = getattr(e, "progress", 100)
+        progress.value = max(0.0, min(1.0, p / 100.0))
+        progress.visible = p < 100
         page.update()
 
     def on_err(e):
@@ -395,13 +393,27 @@ def build_ui(page: ft.Page):
 
     async def on_end(e):
         r_spinner.visible = False
+        progress.visible = False
         page.update()
         wv = cur["wv"]
-        if wv is not None:
-            try:
-                await wv.run_javascript(JS_FIX)
-            except Exception as ex:
-                rep("JS-вставка: " + str(ex)[:60])
+        tab = cur["tab"]
+        if wv is None:
+            return
+        try:
+            await wv.run_javascript(JS_FIX)
+        except Exception as ex:
+            rep("JS-вставка: " + str(ex)[:60])
+        try:
+            res = await wv.run_javascript_returning_result("document.title")
+            if isinstance(res, str):
+                try:
+                    res = json.loads(res) if res[:1] == '"' else res
+                except Exception:
+                    pass
+            if isinstance(res, str) and res.strip() and tab is not None and tab is cur["tab"]:
+                tab["title"] = res.strip()[:40]
+        except Exception:
+            pass
 
     async def open_external(e=None):
         try:
@@ -410,12 +422,22 @@ def build_ui(page: ft.Page):
         except Exception as ex:
             rep("Внешний браузер: " + str(ex)[:80])
 
-    async def web_back(e=None):
+    async def smart_back(e=None):
+        wv = cur["wv"]
         try:
-            if cur["wv"] is not None:
-                await cur["wv"].go_back()
+            if wv is not None and await wv.can_go_back():
+                await wv.go_back()
+                return
         except Exception as ex:
             rep("Назад: " + str(ex)[:60])
+        hide_reader()
+
+    async def web_forward(e=None):
+        try:
+            if cur["wv"] is not None:
+                await cur["wv"].go_forward()
+        except Exception as ex:
+            rep("Вперёд: " + str(ex)[:60])
 
     def web_reload(e=None):
         if cur["tab"] is not None:
@@ -455,7 +477,9 @@ def build_ui(page: ft.Page):
         if old is not None and old is not tab:
             old["wv"] = None
         cur.update(tab=tab, url=tab["url"], title=tab["title"], text_loaded=False)
-        wv = None if S["text"] else make_webview(tab["url"], on_start, on_end, on_err)
+        addr.value = tab["url"]
+        progress.visible = False
+        wv = None if S["text"] else make_webview(tab["url"], on_start, on_end, on_err, on_progress, tab.get("desktop", False))
         tab["wv"] = wv
         cur["wv"] = wv
         r_body.controls.clear()
@@ -494,6 +518,25 @@ def build_ui(page: ft.Page):
         hide_reader()
         refresh_count()
 
+    def navigate(text):
+        text = (text or "").strip()
+        if not text:
+            return
+        if text.startswith(("http://", "https://")):
+            url = text
+        elif "." in text and " " not in text:
+            url = "https://" + text
+        else:
+            url = engine_url(text)
+        t = cur["tab"]
+        if t is None:
+            open_link(url)
+            return
+        t["url"] = url
+        t["sub"] = get_domain(url)
+        save_state()
+        activate(t)
+
     def open_link(url, title="", record=True):
         if not url.startswith("http"):
             url = "https://" + url
@@ -506,7 +549,7 @@ def build_ui(page: ft.Page):
                 save_state()
                 activate(t)
                 return
-        tab = dict(id=new_id(), title=(title or get_domain(url))[:40], url=url, sub=get_domain(url), wv=None)
+        tab = dict(id=new_id(), title=(title or get_domain(url))[:40], url=url, sub=get_domain(url), wv=None, desktop=False)
         TABS.append(tab)
         while len(TABS) > 60:
             if TABS[0] is not cur["tab"]:
@@ -517,6 +560,63 @@ def build_ui(page: ft.Page):
         refresh_count()
         activate(tab)
 
+    # ---------- закладки, копирование, поиск на странице ----------
+    def update_bm():
+        bm_row.controls.clear()
+        for t, u in BOOKMARKS[:6]:
+            bm_row.controls.append(BTN("⭐ " + t[:14], (lambda uu=u, tt=t: (lambda e: open_link(uu, tt)))(), "field", "text"))
+        page.update()
+
+    def add_bookmark(e=None):
+        t = cur["tab"]
+        if t is None:
+            return
+        if not any(b[1] == t["url"] for b in BOOKMARKS):
+            BOOKMARKS.insert(0, [t["title"][:40], t["url"]])
+            save_state()
+            update_bm()
+        snack("Добавлено в закладки")
+
+    async def copy_link(e=None):
+        try:
+            if cur["url"]:
+                await ft.Clipboard().set(cur["url"])
+                snack("Ссылка скопирована")
+        except Exception as ex:
+            rep("Копирование: " + str(ex)[:60])
+
+    async def share_link(e=None):
+        try:
+            if cur["url"]:
+                await ft.Share().share_text(cur["url"])
+        except Exception as ex:
+            rep("Поделиться: " + str(ex)[:60])
+
+    def toggle_desktop(e=None):
+        t = cur["tab"]
+        if t is None:
+            return
+        t["desktop"] = not t.get("desktop", False)
+        activate(t)
+
+    async def open_find(e=None):
+        field = ft.TextField(hint_text="Что найти", autofocus=True, color=P("text"), border_color=P("dim"))
+
+        async def do_find(e=None):
+            wv = cur["wv"]
+            txt = (field.value or "").strip()
+            if wv is not None and txt:
+                try:
+                    await wv.run_javascript("window.find(%s,false,false,true)" % json.dumps(txt))
+                except Exception as ex:
+                    rep("Поиск на странице: " + str(ex)[:60])
+
+        dlg = ft.AlertDialog(
+            bgcolor=P("field"), title=ft.Text("Найти на странице", color=P("text")), content=field,
+            actions=[ft.TextButton(content="Найти дальше", on_click=do_find),
+                     ft.TextButton(content="Закрыть", on_click=lambda e: page.pop_dialog())])
+        page.show_dialog(dlg)
+
     def open_menu(e=None):
         def mk(label, fn):
             async def h(e=None):
@@ -526,18 +626,23 @@ def build_ui(page: ft.Page):
                     await r
             return ft.TextButton(content=label, on_click=h, style=ft.ButtonStyle(color=P("text")))
 
+        t = cur["tab"]
+        desk = bool(t and t.get("desktop"))
         items = [
-            ("◀ Назад по сайту", web_back),
-            ("⟳ Обновить", web_reload),
-            ("🗂 Вкладки", open_tabs),
             ("➕ Новая вкладка", new_tab_focus),
+            ("🗂 Вкладки", open_tabs),
+            ("⭐ В закладки", add_bookmark),
+            ("📋 Копировать ссылку", copy_link),
+            ("📤 Поделиться", share_link),
+            ("🔎 Найти на странице", open_find),
+            ("📱 Версия для телефона" if desk else "🖥 Версия для компьютера", toggle_desktop),
             ("📄 Текст страницы", show_text),
-            ("🌐 В браузере по умолчанию", open_external),
+            ("🌐 Открыть в другом браузере", open_external),
             ("✖ Закрыть вкладку", close_current),
         ]
         dlg = ft.AlertDialog(
             bgcolor=P("field"),
-            content=ft.Column([mk(l, f) for l, f in items], tight=True, spacing=0),
+            content=ft.Column([mk(l, f) for l, f in items], tight=True, spacing=0, scroll=ft.ScrollMode.AUTO),
             actions=[ft.TextButton(content="Закрыть", on_click=lambda e: page.pop_dialog())])
         page.show_dialog(dlg)
 
@@ -617,7 +722,7 @@ def build_ui(page: ft.Page):
             return
         top = page.views[-1]
         if top is reader_view:
-            hide_reader()
+            page.run_task(smart_back)
             return
         page.views.pop()
         if top is cur.get("tabs_view"):
@@ -674,6 +779,15 @@ def build_ui(page: ft.Page):
                 open_link(u, t)
             return h
 
+        def del_bm(u):
+            def h(e):
+                BOOKMARKS[:] = [b for b in BOOKMARKS if b[1] != u]
+                save_state()
+                update_bm()
+                back()
+                open_settings()
+            return h
+
         def go_test(e):
             back()
             open_link(JS_TEST_URL, "Проверка JS", False)
@@ -686,6 +800,11 @@ def build_ui(page: ft.Page):
         engine_grp = ft.RadioGroup(
             content=ft.Column([ft.Radio(value=k, label=ENGINES[k][0]) for k in ENGINES]),
             value=S["engine"], on_change=on_engine)
+        bm_items = [ft.Row([ft.TextButton(content=(t or get_domain(u))[:36], on_click=go_hist(u, t), expand=True),
+                            ft.IconButton(icon=ft.Icons.DELETE, icon_color=P("sub"), on_click=del_bm(u))])
+                    for t, u in BOOKMARKS[:30]]
+        if not bm_items:
+            bm_items = [T("Пока пусто. Меню ⋮ → «⭐ В закладки»", "sub", 13)]
         hist_items = [ft.TextButton(content=(t or get_domain(u))[:48], on_click=go_hist(u, t)) for t, u in VISITED[:15]]
         if not hist_items:
             hist_items = [T("Пока пусто", "sub", 13)]
@@ -695,13 +814,16 @@ def build_ui(page: ft.Page):
             sw("Страницы как текст (вместо сайта)", "text"),
             ft.Divider(color=P("dim")),
             sec("Защита"),
-            sw("🛡 Блокировщик рекламы", "adblock", "Встроенный в браузер. Применяется к новым вкладкам"),
+            sw("🛡 Блокировщик рекламы", "adblock", "Встроенный. Применяется к новым вкладкам. На YouTube и видеосайтах не вмешивается"),
             ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
-            sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика во встроенном браузере"),
+            sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика. Если выключить, будут только ответы и Википедия"),
             T("Поисковик", "text", 14),
             engine_grp,
+            ft.Divider(color=P("dim")),
+            sec("Закладки"),
+            ft.Column(bm_items, spacing=0),
             ft.Divider(color=P("dim")),
             sec("Проверки"),
             BTN("🔬 Проверить JavaScript", go_test, "#3B82F6", "#FFFFFF"),
@@ -712,7 +834,7 @@ def build_ui(page: ft.Page):
             ft.Divider(color=P("dim")),
             ft.ExpansionTile(title=T("📋 Отчёт", "text", 14),
                              controls=[ft.Text("\n".join(REP) or "пусто: открой сайт или сделай поиск", selectable=True, size=12, color=P("sub"))]),
-            T("Tir Browser " + VERSION, "dim", 11),
+            T("Tir Browser " + VERSION + ". Википедия: CC BY-SA 4.0. Названия сервисов принадлежат их владельцам.", "dim", 11),
         ]
         st_view = ft.View(route="/settings", controls=[ft.ListView(controls=items, expand=True, spacing=12, padding=16)],
                           appbar=ft.AppBar(title=ft.Text("Настройки", color=P("text")), bgcolor=P("field"),
@@ -761,13 +883,14 @@ def build_ui(page: ft.Page):
             else:
                 data = await asyncio.to_thread(search_cards, q)
                 if data["answer"]:
-                    results.controls.append(T("⚡ Быстрый ответ", "acc", 16, weight=ft.FontWeight.BOLD))
+                    results.controls.append(T("⚡ Из Википедии", "acc", 16, weight=ft.FontWeight.BOLD))
                     results.controls.append(T(data["answer"][:400], "text", 14, selectable=True))
-                results.controls.append(T("🔗 ИСТОЧНИКИ", "acc", 15, weight=ft.FontWeight.BOLD))
+                results.controls.append(T("🔗 СТАТЬИ ВИКИПЕДИИ", "acc", 15, weight=ft.FontWeight.BOLD))
                 if not data["mixed"]:
-                    results.controls.append(T("Ничего не найдено.", "sub"))
+                    results.controls.append(T("Ничего не найдено. Включи в настройках «🌍 Все сайты и запросы».", "sub"))
                 for item in data["mixed"]:
                     render_card(item)
+                results.controls.append(T("Источник: Википедия, текст по лицензии CC BY-SA 4.0", "dim", 10))
         except Exception:
             results.controls.append(T(traceback.format_exc(), "#F87171", 11, selectable=True))
         spinner.visible = False
@@ -787,6 +910,7 @@ def build_ui(page: ft.Page):
         page.update()
 
     update_chips()
+    update_bm()
 
 
 async def main(page: ft.Page):
