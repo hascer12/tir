@@ -42,7 +42,7 @@ jobs:
         with:
           files: ${{ steps.find.outputs.apk }}
           tag_name: tir-build-${{ github.run_number }}
-          name: Tir Browser v20.0 (сборка ${{ github.run_number }})
+          name: Tir Browser v20.1 (сборка ${{ github.run_number }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
