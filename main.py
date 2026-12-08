@@ -24,11 +24,11 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v21.0"
+VERSION = "v21.1"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/21.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/21.1 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -47,7 +47,7 @@ ENGINES = {
 }
 JS_TEST_URL = "https://www.whatismybrowser.com/detect/is-javascript-enabled/"
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
-S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True}
+S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True, "ua_chrome": False}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
@@ -115,17 +115,42 @@ def clean_txt(raw):
     return re.sub(r"<[^>]+>", " ", str(raw)).strip()
 
 
+def city_variants(city):
+    # "москве" -> "москва" и т.п. (падежные окончания)
+    low = city.strip().lower()
+    out = [low]
+    for a, b in (("ой", "а"), ("ей", "я"), ("ом", "а"), ("е", "а"), ("у", "а"), ("ы", "а"), ("и", "а"), ("и", "ь"), ("ю", "я"), ("е", "ь"), ("е", "")):
+        if low.endswith(a) and len(low) > len(a) + 2:
+            v = low[:-len(a)] + b
+            if v not in out:
+                out.append(v)
+    return out
+
+
+def find_city(city):
+    fallback = None
+    for v in city_variants(city):
+        g = http_get("https://geocoding-api.open-meteo.com/v1/search", params={"name": v, "count": 3, "language": "ru"})
+        res = g.json().get("results") if g is not None and g.status_code == 200 else None
+        if not res:
+            continue
+        for r in res:
+            if str(r.get("name", "")).lower() == v:
+                return r
+        if fallback is None:
+            fallback = res[0]
+    return fallback
+
+
 def try_weather(q):
     ql = q.lower()
     if not any(w in ql for w in ("погод", "температур", "градус", "прогноз")):
         return ""
     stop = ("какая", "какой", "сегодня", "завтра", "сейчас", "погода", "погоду", "в", "во", "на", "прогноз", "температура")
     city = " ".join(w for w in re.sub(r"[^\w\s-]", " ", ql).split() if w not in stop and len(w) > 2) or "Москва"
-    g = http_get("https://geocoding-api.open-meteo.com/v1/search", params={"name": city, "count": 1, "language": "ru"})
-    res = g.json().get("results") if g is not None and g.status_code == 200 else None
-    if not res:
+    loc = find_city(city)
+    if not loc:
         return ""
-    loc = res[0]
     w = http_get("https://api.open-meteo.com/v1/forecast", params={"latitude": loc.get("latitude"), "longitude": loc.get("longitude"), "current_weather": "true"})
     cw = w.json().get("current_weather") if w is not None and w.status_code == 200 else None
     if not cw:
@@ -204,16 +229,47 @@ def wiki_search_cards(q, out_list):
         rep("Вики: " + str(e)[:50])
 
 
+def ddg_instant(q, out_list, ans):
+    # официальный открытый API DuckDuckGo Instant Answer (без разбора чужих страниц)
+    try:
+        r = http_get("https://api.duckduckgo.com/", params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1, "t": "tirbrowser"}, headers=H_API)
+        j = r.json() if r is not None and r.status_code == 200 else {}
+        ab = str(j.get("AbstractText") or "").strip()
+        if len(ab) > 30:
+            ans["ddg"] = ab
+        flat = []
+        for t in (j.get("RelatedTopics") or []):
+            if isinstance(t, dict) and "Topics" in t:
+                flat.extend(t.get("Topics") or [])
+            else:
+                flat.append(t)
+        for t in flat:
+            if len(out_list) >= 5:
+                break
+            if isinstance(t, dict) and t.get("FirstURL") and t.get("Text"):
+                txt = str(t["Text"])
+                out_list.append({"src": "DuckDuckGo", "url": t["FirstURL"], "title": txt.split(" - ")[0][:60], "snip": txt})
+        rep("DuckDuckGo: %d" % len(out_list))
+    except Exception as e:
+        rep("DuckDuckGo: " + str(e)[:50])
+
+
 def search_cards(q):
-    # блокирующая часть: выполняется в отдельном потоке. Только Википедия (официальный API)
-    ans, cw = {}, []
+    # блокирующая часть: выполняется в отдельном потоке. Википедия и DuckDuckGo Instant Answer (официальные API)
+    ans, cw, dd = {}, [], []
     ts = [threading.Thread(target=lambda: wiki_summary(q, ans), daemon=True),
-          threading.Thread(target=lambda: wiki_search_cards(q, cw), daemon=True)]
+          threading.Thread(target=lambda: wiki_search_cards(q, cw), daemon=True),
+          threading.Thread(target=lambda: ddg_instant(q, dd, ans), daemon=True)]
     for t in ts:
         t.start()
     for t in ts:
         t.join(9.0)
-    return {"answer": ans.get("answer", ""), "mixed": cw[:8]}
+    mixed, seen = [], set()
+    for v in [x for grp in zip(cw + [None] * 8, dd + [None] * 8) for x in grp]:
+        if v and v["url"] not in seen:
+            seen.add(v["url"])
+            mixed.append(v)
+    return {"answer": ans.get("answer") or ans.get("ddg", ""), "mixed": mixed[:12]}
 
 
 def load_page_text(url):
@@ -235,7 +291,7 @@ def make_webview(url, on_start, on_end, on_err, on_progress, desktop=False):
     try:
         return WV_CLASS(
             url=url, expand=True, javascript_enabled=True,
-            user_agent=UA_DESKTOP if desktop else UA_MOBILE,
+            user_agent=(UA_DESKTOP if desktop else (UA_MOBILE if S.get("ua_chrome") else None)),
             ad_block_enabled=bool(S.get("adblock")), ad_block_allowed_domains=AD_ALLOW,
             on_page_started=on_start, on_page_finished=on_end,
             on_web_resource_error=on_err, on_progress=on_progress)
@@ -815,10 +871,11 @@ def build_ui(page: ft.Page):
             ft.Divider(color=P("dim")),
             sec("Защита"),
             sw("🛡 Блокировщик рекламы", "adblock", "Встроенный. Применяется к новым вкладкам. На YouTube и видеосайтах не вмешивается"),
+            sw("🎭 Выдавать Тир за Chrome", "ua_chrome", "Выключено: сайты видят настоящий WebView. Включи, если сайт ведёт себя странно. Применяется к новым вкладкам"),
             ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
-            sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает выдачу поисковика. Если выключить, будут только ответы и Википедия"),
+            sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает полную выдачу поисковика. Если выключить, будут только быстрые ответы, Википедия и DuckDuckGo Instant Answer"),
             T("Поисковик", "text", 14),
             engine_grp,
             ft.Divider(color=P("dim")),
@@ -883,14 +940,14 @@ def build_ui(page: ft.Page):
             else:
                 data = await asyncio.to_thread(search_cards, q)
                 if data["answer"]:
-                    results.controls.append(T("⚡ Из Википедии", "acc", 16, weight=ft.FontWeight.BOLD))
+                    results.controls.append(T("⚡ Краткий ответ", "acc", 16, weight=ft.FontWeight.BOLD))
                     results.controls.append(T(data["answer"][:400], "text", 14, selectable=True))
-                results.controls.append(T("🔗 СТАТЬИ ВИКИПЕДИИ", "acc", 15, weight=ft.FontWeight.BOLD))
+                results.controls.append(T("🔗 НАЙДЕНО", "acc", 15, weight=ft.FontWeight.BOLD))
                 if not data["mixed"]:
                     results.controls.append(T("Ничего не найдено. Включи в настройках «🌍 Все сайты и запросы».", "sub"))
                 for item in data["mixed"]:
                     render_card(item)
-                results.controls.append(T("Источник: Википедия, текст по лицензии CC BY-SA 4.0", "dim", 10))
+                results.controls.append(T("Источники: Википедия (CC BY-SA 4.0) и DuckDuckGo Instant Answer. Для полной выдачи включи «🌍 Все сайты и запросы».", "dim", 10))
         except Exception:
             results.controls.append(T(traceback.format_exc(), "#F87171", 11, selectable=True))
         spinner.visible = False
