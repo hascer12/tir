@@ -1,4 +1,6 @@
 import re, json, threading, asyncio, urllib.parse, traceback
+import html as html_mod
+from itertools import zip_longest
 import requests, urllib3
 import flet as ft
 
@@ -24,11 +26,11 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v21.1"
+VERSION = "v21.3"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/21.1 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/21.3 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -47,7 +49,7 @@ ENGINES = {
 }
 JS_TEST_URL = "https://www.whatismybrowser.com/detect/is-javascript-enabled/"
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
-S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True, "ua_chrome": False}
+S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True, "ua_chrome": False, "yt_chrome": False, "more_src": True}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
@@ -201,6 +203,19 @@ def get_domain(url):
     return urllib.parse.urlparse(url).netloc or url[:30]
 
 
+def is_youtube(url):
+    d = get_domain(url).lower().split(":")[0]
+    return d == "youtu.be" or d.endswith(".youtu.be") or d == "youtube.com" or d.endswith(".youtube.com")
+
+
+async def open_chrome_tab(url):
+    # вкладка Chrome поверх Тира (Chrome Custom Tabs): настоящий Chrome со своим входом и куками
+    try:
+        await ft.UrlLauncher().launch_url(url, mode=ft.LaunchMode.IN_APP_BROWSER_VIEW)
+    except Exception as ex:
+        rep("Вкладка Chrome: " + str(ex)[:80])
+
+
 def wiki_summary(q, out):
     try:
         r = http_get("https://ru.wikipedia.org/w/api.php", params={"action": "opensearch", "search": extract_topic(q), "limit": 1, "namespace": 0, "format": "json", "utf8": 1}, headers=H_API)
@@ -254,22 +269,72 @@ def ddg_instant(q, out_list, ans):
         rep("DuckDuckGo: " + str(e)[:50])
 
 
+def wiki_api_cards(domain, src, q, out_list, limit=4):
+    # поиск через открытый API проектов Викимедиа (например, Викисловарь)
+    try:
+        r = http_get("https://%s/w/api.php" % domain, params={"action": "query", "list": "search", "srsearch": extract_topic(q), "srlimit": limit, "format": "json", "utf8": 1}, headers=H_API)
+        items = r.json().get("query", {}).get("search", []) if r is not None and r.status_code == 200 else []
+        for w in items:
+            wt = w.get("title", "")
+            out_list.append({"src": src, "url": "https://%s/wiki/%s" % (domain, urllib.parse.quote(wt)), "title": wt, "snip": clean_txt(w.get("snippet", ""))})
+    except Exception as e:
+        rep(src + ": " + str(e)[:50])
+
+
+def wikidata_cards(q, out_list):
+    # Викиданные: короткие описания сущностей
+    try:
+        r = http_get("https://www.wikidata.org/w/api.php", params={"action": "wbsearchentities", "search": extract_topic(q), "language": "ru", "uselang": "ru", "format": "json", "limit": 3}, headers=H_API)
+        for it in (r.json().get("search", []) if r is not None and r.status_code == 200 else []):
+            if it.get("id"):
+                out_list.append({"src": "Викиданные", "url": "https://www.wikidata.org/wiki/" + it["id"], "title": str(it.get("label") or it["id"])[:60], "snip": str(it.get("description") or "")})
+    except Exception as e:
+        rep("Викиданные: " + str(e)[:50])
+
+
+def books_cards(q, out_list):
+    # Open Library: книги
+    try:
+        r = http_get("https://openlibrary.org/search.json", params={"q": extract_topic(q), "limit": 4, "fields": "key,title,author_name,first_publish_year"}, headers=H_API)
+        for d in (r.json().get("docs", []) if r is not None and r.status_code == 200 else [])[:4]:
+            if d.get("key") and d.get("title"):
+                who = ", ".join(d.get("author_name") or [])[:60]
+                year = d.get("first_publish_year") or ""
+                out_list.append({"src": "Open Library", "url": "https://openlibrary.org" + d["key"], "title": str(d["title"])[:60], "snip": ("%s %s" % (who, year)).strip()})
+    except Exception as e:
+        rep("Open Library: " + str(e)[:50])
+
+
+def stack_cards(q, out_list):
+    # Stack Exchange: вопросы по программированию
+    try:
+        r = http_get("https://api.stackexchange.com/2.3/search/advanced", params={"order": "desc", "sort": "relevance", "q": q, "site": "stackoverflow", "pagesize": 4}, headers=H_API)
+        for it in (r.json().get("items", []) if r is not None and r.status_code == 200 else [])[:4]:
+            if it.get("link") and it.get("title"):
+                out_list.append({"src": "Stack Overflow", "url": it["link"], "title": html_mod.unescape(str(it["title"]))[:60], "snip": "Ответов: %s" % it.get("answer_count", 0)})
+    except Exception as e:
+        rep("Stack Overflow: " + str(e)[:50])
+
+
 def search_cards(q):
-    # блокирующая часть: выполняется в отдельном потоке. Википедия и DuckDuckGo Instant Answer (официальные API)
-    ans, cw, dd = {}, [], []
-    ts = [threading.Thread(target=lambda: wiki_summary(q, ans), daemon=True),
-          threading.Thread(target=lambda: wiki_search_cards(q, cw), daemon=True),
-          threading.Thread(target=lambda: ddg_instant(q, dd, ans), daemon=True)]
+    # блокирующая часть: выполняется в отдельном потоке. Только открытые API (без разбора чужих страниц)
+    ans, cw, dd, wk, wd, bk, so = {}, [], [], [], [], [], []
+    jobs = [lambda: wiki_summary(q, ans), lambda: wiki_search_cards(q, cw), lambda: ddg_instant(q, dd, ans)]
+    if S.get("more_src"):
+        jobs += [lambda: wiki_api_cards("ru.wiktionary.org", "Викисловарь", q, wk),
+                 lambda: wikidata_cards(q, wd), lambda: books_cards(q, bk), lambda: stack_cards(q, so)]
+    ts = [threading.Thread(target=j, daemon=True) for j in jobs]
     for t in ts:
         t.start()
     for t in ts:
         t.join(9.0)
     mixed, seen = [], set()
-    for v in [x for grp in zip(cw + [None] * 8, dd + [None] * 8) for x in grp]:
-        if v and v["url"] not in seen:
-            seen.add(v["url"])
-            mixed.append(v)
-    return {"answer": ans.get("answer") or ans.get("ddg", ""), "mixed": mixed[:12]}
+    for grp in zip_longest(cw, dd, wk, wd, bk, so):
+        for v in grp:
+            if v and v["url"] not in seen:
+                seen.add(v["url"])
+                mixed.append(v)
+    return {"answer": ans.get("answer") or ans.get("ddg", ""), "mixed": mixed[:16]}
 
 
 def load_page_text(url):
@@ -478,6 +543,10 @@ def build_ui(page: ft.Page):
         except Exception as ex:
             rep("Внешний браузер: " + str(ex)[:80])
 
+    async def open_chrome_current(e=None):
+        if cur["url"]:
+            await open_chrome_tab(cur["url"])
+
     async def smart_back(e=None):
         wv = cur["wv"]
         try:
@@ -585,6 +654,9 @@ def build_ui(page: ft.Page):
         else:
             url = engine_url(text)
         t = cur["tab"]
+        if S.get("yt_chrome") and is_youtube(url):
+            page.run_task(open_chrome_tab, url)
+            return
         if t is None:
             open_link(url)
             return
@@ -596,6 +668,9 @@ def build_ui(page: ft.Page):
     def open_link(url, title="", record=True):
         if not url.startswith("http"):
             url = "https://" + url
+        if S.get("yt_chrome") and is_youtube(url):
+            page.run_task(open_chrome_tab, url)
+            return
         if record:
             VISITED[:] = [v for v in VISITED if v[1] != url]
             VISITED.insert(0, [(title or get_domain(url))[:60], url])
@@ -693,7 +768,8 @@ def build_ui(page: ft.Page):
             ("🔎 Найти на странице", open_find),
             ("📱 Версия для телефона" if desk else "🖥 Версия для компьютера", toggle_desktop),
             ("📄 Текст страницы", show_text),
-            ("🌐 Открыть в другом браузере", open_external),
+            ("🌐 Во вкладке Chrome", open_chrome_current),
+            ("↗ Открыть в другом браузере", open_external),
             ("✖ Закрыть вкладку", close_current),
         ]
         dlg = ft.AlertDialog(
@@ -871,6 +947,8 @@ def build_ui(page: ft.Page):
             ft.Divider(color=P("dim")),
             sec("Защита"),
             sw("🛡 Блокировщик рекламы", "adblock", "Встроенный. Применяется к новым вкладкам. На YouTube и видеосайтах не вмешивается"),
+            sw("🧩 Больше источников в карточках", "more_src", "Запрос уходит ещё в Викисловарь, Викиданные, Open Library и Stack Overflow. Выключи, если не нужно"),
+            sw("▶ YouTube открывать во вкладке Chrome", "yt_chrome", "Выключено по умолчанию. Окно Chrome поверх Тира: там твой вход в Google, и видео играет. Нужен установленный Chrome"),
             sw("🎭 Выдавать Тир за Chrome", "ua_chrome", "Выключено: сайты видят настоящий WebView. Включи, если сайт ведёт себя странно. Применяется к новым вкладкам"),
             ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
@@ -947,7 +1025,7 @@ def build_ui(page: ft.Page):
                     results.controls.append(T("Ничего не найдено. Включи в настройках «🌍 Все сайты и запросы».", "sub"))
                 for item in data["mixed"]:
                     render_card(item)
-                results.controls.append(T("Источники: Википедия (CC BY-SA 4.0) и DuckDuckGo Instant Answer. Для полной выдачи включи «🌍 Все сайты и запросы».", "dim", 10))
+                results.controls.append(T("Источники: Википедия (CC BY-SA 4.0), DuckDuckGo Instant Answer, Викисловарь, Викиданные, Open Library, Stack Overflow. Для полной выдачи любого поисковика включи «🌍 Все сайты и запросы».", "dim", 10))
         except Exception:
             results.controls.append(T(traceback.format_exc(), "#F87171", 11, selectable=True))
         spinner.visible = False
