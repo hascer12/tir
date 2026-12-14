@@ -26,11 +26,11 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v21.5"
+VERSION = "v21.6"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/21.5 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/21.6 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -350,6 +350,46 @@ def load_page_text(url):
     return plain[:8000] if len(plain) > 60 else "Текст скрыт сайтом от прямого чтения."
 
 
+STOP_W = set("""этот этого этом этой этих этим эти того тому свой свою своей своих всех всего всем между через после перед более менее очень можно нужно только также если чтобы когда пока даже ещё уже были было была будет будут быть есть стал стала стали него неё них нам вам нас вас них которые который которая которое которой которых которым этому какой какая какие как так там тут здесь потому поэтому однако тоже себя себе при для без про под над или либо что это вот
+that this with from have your they will about there what which their been were would also than then them these those into more most some such only over just like when where while your you are the and for not but can has had its our out all any one two""".split())
+
+
+def summarize_text(text, n=5):
+    # локальная «суть страницы»: выбираем самые важные предложения по частоте слов. Ничего никуда не отправляется
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) < 200:
+        return None
+    sents = [x.strip() for x in re.split(r"(?<=[.!?…])\s+", text) if 40 <= len(x.strip()) <= 400]
+    if not sents:
+        return None
+    from collections import Counter
+    freq = Counter(w for w in re.findall(r"[a-zа-яё]{4,}", text.lower()) if w not in STOP_W)
+    if not freq:
+        return None
+    scored = []
+    for i, snt in enumerate(sents):
+        ws = [w for w in re.findall(r"[a-zа-яё]{4,}", snt.lower()) if w not in STOP_W]
+        if len(ws) < 4:
+            continue
+        sc = sum(freq[w] for w in ws) / (len(ws) ** 0.6)
+        if i < 10:
+            sc *= 1.15
+        scored.append((sc, i, snt))
+    scored.sort(reverse=True)
+    pick, seen = [], []
+    for sc, i, snt in scored:
+        key = set(re.findall(r"[a-zа-яё]{4,}", snt.lower()))
+        if any(len(key & k) > 0.6 * max(1, min(len(key), len(k))) for k in seen):
+            continue
+        seen.append(key)
+        pick.append((i, snt))
+        if len(pick) >= n:
+            break
+    pick.sort()
+    total = len(re.findall(r"\w+", text))
+    return {"points": [x[1] for x in pick], "keys": [w for w, _ in freq.most_common(8)], "words": total, "minutes": max(1, round(total / 180))}
+
+
 def make_webview(url, on_start, on_end, on_err, on_progress, desktop=False):
     if WV_CLASS is None:
         rep("WebView: пакета нет")
@@ -438,7 +478,6 @@ def build_ui(page: ft.Page):
         ft.Row([T("🎯 Tir " + VERSION, "text", 16, weight=ft.FontWeight.BOLD, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 count_btn,
                 ghost_btn,
-                ft.IconButton(icon=ft.Icons.LOCAL_FIRE_DEPARTMENT, icon_color="#F43F5E", tooltip="Паника: стереть всё", on_click=lambda e: page.run_task(panic)),
                 ft.IconButton(icon=ft.Icons.SETTINGS, icon_color=P("sub"), on_click=lambda e: open_settings())]),
         ft.Row([ent, BTN("НАЙТИ", search_click, "#3B82F6", "#FFFFFF")]),
         ft.Row([BTN("🌍 Везде: 5 поисковиков сразу", lambda e: page.run_task(search_all), "btn", "acc")]),
@@ -602,6 +641,45 @@ def build_ui(page: ft.Page):
             return
         set_mode("text")
         await load_text_async()
+
+    async def show_summary(e=None):
+        if cur["tab"] is None or not cur["url"]:
+            return
+        set_mode("text")
+        r_body.controls.clear()
+        r_body.controls.append(T("Читаю страницу...", "sub"))
+        r_spinner.visible = True
+        page.update()
+        txt = ""
+        wv = cur["wv"]
+        if wv is not None:
+            try:
+                res = await wv.run_javascript_returning_result("document.body ? document.body.innerText : ''")
+                if isinstance(res, str) and res[:1] == '"':
+                    try:
+                        res = json.loads(res)
+                    except Exception:
+                        pass
+                txt = res if isinstance(res, str) else ""
+            except Exception as ex:
+                rep("Суть: " + str(ex)[:60])
+        if len(txt) < 200:
+            txt = await asyncio.to_thread(load_page_text, cur["url"])
+        data = await asyncio.to_thread(summarize_text, txt[:60000])
+        r_body.controls.clear()
+        r_body.controls.append(T("📝 Суть страницы", "acc", 18, weight=ft.FontWeight.BOLD))
+        if not data:
+            r_body.controls.append(T("Мало текста для выжимки. Открой статью или длинную страницу.", "sub", 14))
+        else:
+            r_body.controls.append(T("~%d мин чтения  •  %d слов" % (data["minutes"], data["words"]), "sub", 12))
+            r_body.controls.append(T("🔑 " + ", ".join(data["keys"]), "link", 13))
+            for pnt in data["points"]:
+                r_body.controls.append(T("• " + pnt, "text", 14, selectable=True))
+            r_body.controls.append(T("Считается прямо на телефоне, текст страницы никуда не отправляется.", "dim", 10))
+        if wv is not None:
+            r_body.controls.append(BTN("🌐 Вернуться к сайту", lambda e: set_mode("web"), "#3B82F6", "#FFFFFF"))
+        r_spinner.visible = False
+        page.update()
 
     def activate(tab):
         old = cur["tab"]
@@ -767,6 +845,7 @@ def build_ui(page: ft.Page):
         desk = bool(t and t.get("desktop"))
         items = [
             ("➕ Новая вкладка", new_tab_focus),
+            ("📝 Суть страницы за 10 секунд", show_summary),
             ("🗂 Вкладки", open_tabs),
             ("⭐ В закладки", add_bookmark),
             ("📋 Копировать ссылку", copy_link),
@@ -777,7 +856,6 @@ def build_ui(page: ft.Page):
             ("🌐 Во вкладке Chrome", open_chrome_current),
             ("↗ Открыть в другом браузере", open_external),
             ("👻 Призрак: вкл/выкл", toggle_ghost),
-            ("🔥 Паника: стереть всё", panic),
             ("✖ Закрыть вкладку", close_current),
         ]
         dlg = ft.AlertDialog(
@@ -885,7 +963,7 @@ def build_ui(page: ft.Page):
         update_chips()
         rep("История стёрта")
 
-    # ---------- Призрак, «Везде» и паника ----------
+    # ---------- Призрак и «Везде» ----------
     async def wipe_webview(wv):
         if wv is None:
             return
@@ -951,21 +1029,6 @@ def build_ui(page: ft.Page):
         refresh_count()
         activate(first)
         snack("Открыто 5 вкладок. Переключайся через значок вкладок")
-
-    async def panic(e=None):
-        await wipe_webview(cur["wv"])
-        GHOST["on"] = False
-        ghost_btn.icon_color = P("sub")
-        TABS.clear()
-        cur["tab"] = None
-        wipe_all()
-        ent.value = ""
-        results.controls.clear()
-        status.value = "Готов"
-        hide_reader()
-        refresh_count()
-        REP.clear()
-        page.update()
 
     def open_settings(e=None):
         def back(e=None):
@@ -1041,9 +1104,8 @@ def build_ui(page: ft.Page):
             sw("▶ YouTube открывать во вкладке Chrome", "yt_chrome", "Выключено по умолчанию. Окно Chrome поверх Тира: там твой вход в Google, и видео играет. Нужен установленный Chrome"),
             sw("🎭 Выдавать Тир за Chrome", "ua_chrome", "Выключено: сайты видят настоящий WebView. Включи, если сайт ведёт себя странно. Применяется к новым вкладкам"),
             ft.Divider(color=P("dim")),
-            sec("Призрак и паника"),
-            T("👻 Призрак (значок с перечёркнутым глазом наверху): пока включён, история, запросы и вкладки не запоминаются, а при выключении его вкладки закрываются. 🔥 Паника стирает вкладки, историю, куки и данные страницы и сразу возвращает на чистый главный экран. В отчёте следов не остаётся.", "sub", 12),
-            BTN("🔥 Паника: стереть всё", lambda e: page.run_task(panic), "#DC2626", "#FFFFFF"),
+            sec("Призрак"),
+            T("👻 Значок с перечёркнутым глазом наверху. Пока он включён, история, запросы и вкладки не запоминаются, а при выключении его вкладки закрываются и данные страницы стираются.", "sub", 12),
             ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
