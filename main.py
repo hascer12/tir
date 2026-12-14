@@ -26,11 +26,11 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v21.3"
+VERSION = "v21.5"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/21.3 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/21.5 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -50,6 +50,7 @@ ENGINES = {
 JS_TEST_URL = "https://www.whatismybrowser.com/detect/is-javascript-enabled/"
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
 S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True, "ua_chrome": False, "yt_chrome": False, "more_src": True}
+GHOST = {"on": False}
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
     False: dict(bg="#F8FAFC", field="#FFFFFF", text="#0F172A", sub="#475569", link="#2563EB", btn="#E2E8F0", acc="#0284C7", dim="#94A3B8"),
@@ -390,7 +391,7 @@ async def _save_state():
     try:
         await HOLD["prefs"].set("tir3", json.dumps({
             "S": S, "H": HISTORY[:12], "V": VISITED[:50], "B": BOOKMARKS[:100],
-            "T": [[t["title"], t["url"]] for t in TABS[:60]]}))
+            "T": [[t["title"], t["url"]] for t in TABS[:60] if not t.get("ghost")]}))
     except Exception as e:
         rep("save_state: " + str(e)[:60])
 
@@ -427,15 +428,20 @@ def build_ui(page: ft.Page):
     chip = ft.Row([], wrap=True, spacing=8)
     bm_row = ft.Row([], wrap=True, spacing=8)
     count_btn = ft.OutlinedButton(content=str(len(TABS)), on_click=lambda e: open_tabs(), style=ft.ButtonStyle(color=P("text")))
+    ghost_btn = ft.IconButton(icon=ft.Icons.VISIBILITY_OFF, icon_color=(P("acc") if GHOST["on"] else P("sub")),
+                              tooltip="Призрак: ничего не запоминать", on_click=lambda e: page.run_task(toggle_ghost))
 
     async def search_click(e=None):
         await run_search()
 
     page.add(ft.Column([
-        ft.Row([T("🌐 Tir Browser " + VERSION, "text", 16, weight=ft.FontWeight.BOLD, expand=True),
+        ft.Row([T("🎯 Tir " + VERSION, "text", 16, weight=ft.FontWeight.BOLD, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 count_btn,
+                ghost_btn,
+                ft.IconButton(icon=ft.Icons.LOCAL_FIRE_DEPARTMENT, icon_color="#F43F5E", tooltip="Паника: стереть всё", on_click=lambda e: page.run_task(panic)),
                 ft.IconButton(icon=ft.Icons.SETTINGS, icon_color=P("sub"), on_click=lambda e: open_settings())]),
         ft.Row([ent, BTN("НАЙТИ", search_click, "#3B82F6", "#FFFFFF")]),
+        ft.Row([BTN("🌍 Везде: 5 поисковиков сразу", lambda e: page.run_task(search_all), "btn", "acc")]),
         chip, bm_row, ft.Row([spinner, status], spacing=8), results,
     ], expand=True))
 
@@ -671,7 +677,7 @@ def build_ui(page: ft.Page):
         if S.get("yt_chrome") and is_youtube(url):
             page.run_task(open_chrome_tab, url)
             return
-        if record:
+        if record and not GHOST["on"]:
             VISITED[:] = [v for v in VISITED if v[1] != url]
             VISITED.insert(0, [(title or get_domain(url))[:60], url])
             del VISITED[50:]
@@ -680,7 +686,7 @@ def build_ui(page: ft.Page):
                 save_state()
                 activate(t)
                 return
-        tab = dict(id=new_id(), title=(title or get_domain(url))[:40], url=url, sub=get_domain(url), wv=None, desktop=False)
+        tab = dict(id=new_id(), title=(title or get_domain(url))[:40], url=url, sub=get_domain(url), wv=None, desktop=False, ghost=GHOST["on"])
         TABS.append(tab)
         while len(TABS) > 60:
             if TABS[0] is not cur["tab"]:
@@ -770,6 +776,8 @@ def build_ui(page: ft.Page):
             ("📄 Текст страницы", show_text),
             ("🌐 Во вкладке Chrome", open_chrome_current),
             ("↗ Открыть в другом браузере", open_external),
+            ("👻 Призрак: вкл/выкл", toggle_ghost),
+            ("🔥 Паника: стереть всё", panic),
             ("✖ Закрыть вкладку", close_current),
         ]
         dlg = ft.AlertDialog(
@@ -814,7 +822,7 @@ def build_ui(page: ft.Page):
             fg = "#FFFFFF" if active else P("text")
             head = ft.Row([
                 ft.Icon(icon=ft.Icons.PUBLIC, size=18, color=fg),
-                ft.Text(t["title"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, size=13, color=fg, weight=ft.FontWeight.BOLD),
+                ft.Text(("👻 " if t.get("ghost") else "") + t["title"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, size=13, color=fg, weight=ft.FontWeight.BOLD),
                 ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18, icon_color=fg, on_click=lambda e, tt=t: close_t(tt)),
             ], spacing=4)
             body = ft.Container(
@@ -876,6 +884,88 @@ def build_ui(page: ft.Page):
         save_state()
         update_chips()
         rep("История стёрта")
+
+    # ---------- Призрак, «Везде» и паника ----------
+    async def wipe_webview(wv):
+        if wv is None:
+            return
+        try:
+            await wv.run_javascript(
+                "try{localStorage.clear();sessionStorage.clear();document.cookie.split(';').forEach(function(c){"
+                "document.cookie=c.replace(/^ +/,'').replace(/=.*/,'=;expires='+new Date(0).toUTCString()+';path=/');});}catch(x){}")
+        except Exception:
+            pass
+        for name in ("clear_cookies", "clear_cache", "clear_local_storage"):
+            fn = getattr(wv, name, None)
+            if fn is None:
+                continue
+            try:
+                r = fn()
+                if asyncio.iscoroutine(r):
+                    await r
+            except Exception:
+                pass
+
+    async def toggle_ghost(e=None):
+        if not GHOST["on"]:
+            GHOST["on"] = True
+            ghost_btn.icon_color = P("acc")
+            page.update()
+            snack("👻 Призрак включён: история, запросы и вкладки не запоминаются")
+            return
+        GHOST["on"] = False
+        ghost_btn.icon_color = P("sub")
+        was = cur["tab"]
+        if was is not None and was.get("ghost"):
+            await wipe_webview(cur["wv"])
+        for x in [x for x in TABS if x.get("ghost")]:
+            TABS.remove(x)
+        refresh_count()
+        if was is not None and all(was is not x for x in TABS):
+            cur["tab"] = None
+            hide_reader()
+        page.update()
+        snack("Призрак выключен, его вкладки закрыты")
+
+    async def search_all(e=None):
+        q = (ent.value or "").strip()
+        if not q:
+            return
+        if q not in HISTORY and not GHOST["on"]:
+            HISTORY.insert(0, q)
+            save_state()
+            update_chips()
+        order = [S.get("engine", "ddg")] + [k for k in ("google", "yandex", "bing", "ddg", "brave") if k != S.get("engine", "ddg")]
+        first = None
+        for k in order[:5]:
+            url = ENGINES[k][1].format(q=urllib.parse.quote(q))
+            tab = next((t for t in TABS if t["url"] == url), None)
+            if tab is None:
+                tab = dict(id=new_id(), title=(ENGINES[k][0] + ": " + q)[:40], url=url, sub=get_domain(url), wv=None, desktop=False, ghost=GHOST["on"])
+                TABS.append(tab)
+            if first is None:
+                first = tab
+        while len(TABS) > 60:
+            TABS.pop(0 if TABS[0] is not first else 1)
+        save_state()
+        refresh_count()
+        activate(first)
+        snack("Открыто 5 вкладок. Переключайся через значок вкладок")
+
+    async def panic(e=None):
+        await wipe_webview(cur["wv"])
+        GHOST["on"] = False
+        ghost_btn.icon_color = P("sub")
+        TABS.clear()
+        cur["tab"] = None
+        wipe_all()
+        ent.value = ""
+        results.controls.clear()
+        status.value = "Готов"
+        hide_reader()
+        refresh_count()
+        REP.clear()
+        page.update()
 
     def open_settings(e=None):
         def back(e=None):
@@ -951,6 +1041,10 @@ def build_ui(page: ft.Page):
             sw("▶ YouTube открывать во вкладке Chrome", "yt_chrome", "Выключено по умолчанию. Окно Chrome поверх Тира: там твой вход в Google, и видео играет. Нужен установленный Chrome"),
             sw("🎭 Выдавать Тир за Chrome", "ua_chrome", "Выключено: сайты видят настоящий WebView. Включи, если сайт ведёт себя странно. Применяется к новым вкладкам"),
             ft.Divider(color=P("dim")),
+            sec("Призрак и паника"),
+            T("👻 Призрак (значок с перечёркнутым глазом наверху): пока включён, история, запросы и вкладки не запоминаются, а при выключении его вкладки закрываются. 🔥 Паника стирает вкладки, историю, куки и данные страницы и сразу возвращает на чистый главный экран. В отчёте следов не остаётся.", "sub", 12),
+            BTN("🔥 Паника: стереть всё", lambda e: page.run_task(panic), "#DC2626", "#FFFFFF"),
+            ft.Divider(color=P("dim")),
             sec("Поиск и видео"),
             sw("🎬 Видеосайты: поисковик внутри Тира", "video_ext", "Только запросы про видеосайты (рутуб, ютуб и т.п.)"),
             sw("🌍 Все сайты и запросы: поисковик внутри Тира", "web_search", "Любой запрос открывает полную выдачу поисковика. Если выключить, будут только быстрые ответы, Википедия и DuckDuckGo Instant Answer"),
@@ -992,7 +1086,7 @@ def build_ui(page: ft.Page):
         q = (ent.value or "").strip()
         if not q:
             return
-        if q not in HISTORY:
+        if q not in HISTORY and not GHOST["on"]:
             HISTORY.insert(0, q)
             save_state()
             update_chips()
