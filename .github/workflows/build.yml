@@ -28,6 +28,36 @@ jobs:
       - name: Install Flet
         run: pip install "flet>=0.86.5" "flet-cli>=0.86.5"
 
+      - name: Make app icon
+        run: |
+          pip install pillow
+          mkdir -p assets
+          python - <<'PY'
+          from PIL import Image, ImageDraw
+          S = 2048
+          img = Image.new("RGB", (S, S))
+          d = ImageDraw.Draw(img)
+          top, bot = (15, 23, 42), (30, 41, 59)
+          for y in range(S):
+              t = y / (S - 1)
+              d.line([(0, y), (S, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
+          c = S // 2
+          for r, col in [(640, (56, 189, 248)), (520, (15, 23, 42)), (400, (59, 130, 246)), (280, (15, 23, 42)), (160, (244, 63, 94))]:
+              d.ellipse([c - r, c - r, c + r, c + r], fill=col)
+          d.ellipse([c - 52, c - 52, c + 52, c + 52], fill=(248, 250, 252))
+          for a, b in (((c - 760, c), (c - 700, c)), ((c + 700, c), (c + 760, c)), ((c, c - 760), (c, c - 700)), ((c, c + 700), (c, c + 760))):
+              d.line([a, b], fill=(248, 250, 252), width=26)
+          img.resize((1024, 1024), Image.LANCZOS).save("assets/icon.png")
+          print("icon ok")
+          PY
+
+      - name: Stamp build fingerprint
+        run: |
+          SHA=$(git rev-parse --short HEAD)
+          TIME=$(date -u +"%Y-%m-%d %H:%M UTC")
+          sed -i "s/BUILD_SHA = \"локально\"/BUILD_SHA = \"$SHA\"/" main.py
+          sed -i "s/BUILD_TIME = \"—\"/BUILD_TIME = \"$TIME\"/" main.py
+
       - name: Build APK
         run: flet build apk --yes
 
@@ -42,7 +72,7 @@ jobs:
         with:
           files: ${{ steps.find.outputs.apk }}
           tag_name: tir-build-${{ github.run_number }}
-          name: Tir Browser v20.1 (сборка ${{ github.run_number }})
+          name: Tir Browser v21.9 (сборка ${{ github.run_number }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
