@@ -31,7 +31,7 @@ SESSION.trust_env = False
 VERSION = "v23.0"
 # Адрес твоего сервера (Cloudflare Worker), например "https://tir-reg.твоё-имя.workers.dev".
 # Без него пароль дня и режимы тестера/разработчика не работают.
-SERVER_URL = ""
+SERVER_URL = "https://tir-reg.roblox-998.workers.dev"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
