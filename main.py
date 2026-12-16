@@ -1,5 +1,6 @@
 import re, json, threading, asyncio, urllib.parse, traceback
 import os, time, hmac, hashlib, datetime, secrets, base64
+import email.utils
 import html as html_mod
 from itertools import zip_longest
 import requests, urllib3
@@ -27,11 +28,13 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v22.0"
+VERSION = "v22.1"
+# Адрес твоего сервера (Cloudflare Worker), например "https://tir-reg.твоё-имя.workers.dev". Пусто = без слежения и банов.
+SERVER_URL="https://tir-reg.roblox-998.workers.dev"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/22.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/22.1 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -59,8 +62,9 @@ BUILD_SHA = "локально"
 BUILD_TIME = "—"
 NEW_FEATURES = [
     "🔑 Пароль дня: вставляется прямо в строку поиска, у обычного пользователя ничего не меняется",
-    "🧪 Режим тестера и режим разработчика с проверками и отчётом",
-    "🔐 В приложении только проверочный ключ: пароль может выписать только владелец секретного ключа",
+    "📱 Пароль привязан к конкретному телефону и не работает на другом",
+    "🕒 Дата проверяется по интернету: подменой часов старый пароль не оживить",
+    "👥 Разработчик видит, кто в режиме тестера, и может закрыть доступ (бан)",
 ]
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
@@ -71,7 +75,8 @@ VISITED = []
 BOOKMARKS = []
 TABS = []
 _ID = [0]
-HOLD = {"page": None, "prefs": None}
+HOLD = {"page": None, "prefs": None, "akey": ""}
+DEVICE = {"id": ""}
 
 # Скрипт: ссылки "в новом окне" открываем в этой же вкладке + встряска для ленивой подгрузки
 JS_FIX = ("(function(){try{if(window.__tir){return;}window.__tir=1;"
@@ -404,7 +409,8 @@ def summarize_text(text, n=5):
 # ---------- Пароль дня ----------
 # Обычный пользователь просто открывает Тир. Тестер или разработчик вставляет пароль дня в строку поиска.
 # В приложении лежит только ПУБЛИЧНЫЙ ключ: подделать пароль нельзя, выписать его может лишь тот,
-# у кого секретный ключ (скрипт gen_codes.py на телефоне разработчика). Пароль действует до полуночи по Москве.
+# у кого секретный ключ (скрипт gen_codes.py на телефоне разработчика). Пароль действует до полуночи по Москве
+# и подходит только к тому телефону, для которого выписан.
 PUB_KEY = bytes.fromhex("77141b448b5803a4eb0abee15f015334671f9ce64d4bef54aa5eecaf63a6227e")
 _P = 2 ** 255 - 19
 _Q = 2 ** 252 + 27742317777372353535851937790883648493
@@ -486,8 +492,8 @@ def day_msk():
     return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date()
 
 
-def token_msg(role, day):
-    return ("tir|%s|%s" % (role, day.isoformat())).encode()
+def token_msg(role, day, device):
+    return ("tir|%s|%s|%s" % (role, day.isoformat(), device)).encode()
 
 
 def parse_token(text):
@@ -500,15 +506,66 @@ def parse_token(text):
         return None
 
 
-def check_token(text):
+def check_token(text, day, device):
     sig = parse_token(text)
-    if sig is None:
+    if sig is None or day is None or not device:
         return None
-    day = day_msk()
     for role in ("admin", "tester"):
-        if ed_verify(PUB_KEY, token_msg(role, day), sig):
+        if ed_verify(PUB_KEY, token_msg(role, day, device), sig):
             return role
     return None
+
+
+def new_device_id():
+    return "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for _ in range(10))
+
+
+def fmt_id(s):
+    return s[:5] + "-" + s[5:]
+
+
+def net_day():
+    # сегодняшняя дата по Москве из интернета (сервер или заголовок Date), не по часам телефона
+    if SERVER_URL:
+        try:
+            r = SESSION.get(SERVER_URL.rstrip("/") + "/time", headers=H_API, timeout=(4.0, 6.0))
+            if r.status_code == 200:
+                return datetime.date.fromisoformat(r.json()["day"])
+        except Exception as e:
+            rep("net_day (сервер): " + str(e)[:60])
+    try:
+        r = SESSION.head("https://www.cloudflare.com", headers=H_WEB, timeout=(4.0, 6.0))
+        dt = email.utils.parsedate_to_datetime(r.headers["Date"])
+        return (dt.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=3)).date()
+    except Exception as e:
+        rep("net_day (Date): " + str(e)[:60])
+    return None
+
+
+def server_call(method, path, body=None, admin=False):
+    # связь со своим сервером; сертификат проверяется (admin-ключ нельзя отдавать по непроверенному каналу)
+    if not SERVER_URL:
+        return None
+    try:
+        hd = {"User-Agent": "TirBrowser/22.1"}
+        if admin:
+            hd["X-Admin-Key"] = HOLD.get("akey", "")
+        r = SESSION.request(method, SERVER_URL.rstrip("/") + path, json=body, headers=hd, timeout=(4.0, 8.0))
+        return r.json() if r.status_code == 200 else None
+    except Exception as e:
+        rep("сервер: " + str(e)[:70])
+        return None
+
+
+def report(kind, role=""):
+    return server_call("POST", "/event", {"d": DEVICE["id"], "kind": kind, "role": role, "v": VERSION})
+
+
+def fmt_ts(ms):
+    try:
+        return (datetime.datetime.fromtimestamp(ms / 1000.0, datetime.timezone.utc) + datetime.timedelta(hours=3)).strftime("%d.%m %H:%M")
+    except Exception:
+        return "?"
 
 
 def cur_role():
@@ -557,6 +614,21 @@ async def save_role():
         await HOLD["prefs"].set("tir_role_v2", json.dumps(ROLE))
     except Exception as e:
         rep("save_role: " + str(e)[:60])
+
+
+async def load_device():
+    try:
+        raw = await HOLD["prefs"].get("tir_device_v1")
+        if isinstance(raw, str) and re.fullmatch(r"[A-Z0-9]{10}", raw):
+            DEVICE["id"] = raw
+        else:
+            DEVICE["id"] = new_device_id()
+            await HOLD["prefs"].set("tir_device_v1", DEVICE["id"])
+        HOLD["akey"] = (await HOLD["prefs"].get("tir_akey")) or ""
+    except Exception as e:
+        rep("load_device: " + str(e)[:60])
+        if not DEVICE["id"]:
+            DEVICE["id"] = new_device_id()
 
 
 def default_S():
@@ -638,21 +710,84 @@ def build_ui(page: ft.Page):
 
     role_badge = T(BADGE.get(cur_role(), ""), "acc", 12)
 
+    def drop_role():
+        ROLE["r"], ROLE["day"] = "user", ""
+        role_badge.value = ""
+
     async def unlock_from(q):
-        role = await asyncio.to_thread(check_token, q)
         ent.value = ""
         try:
             addr.value = ""
         except Exception:
             pass
-        if role:
-            ROLE["r"], ROLE["day"] = role, day_msk().isoformat()
-            await save_role()
-            role_badge.value = BADGE[role]
-            snack(ROLE_NAME[role] + ": режим включён до полуночи по Москве")
-        else:
-            snack("Пароль не подошёл или устарел")
+        snack("Проверяю пароль...")
+        day = await asyncio.to_thread(net_day)
+        if day is None:
+            snack("Нет интернета: не получилось проверить пароль")
+            return
+        role = await asyncio.to_thread(check_token, q, day, DEVICE["id"])
+        if not role:
+            await asyncio.to_thread(report, "fail")
+            snack("Пароль не подошёл: он устарел или выписан для другого телефона")
+            return
+        resp = await asyncio.to_thread(report, "login", role)
+        if resp and resp.get("banned"):
+            snack("Доступ закрыт разработчиком")
+            return
+        ROLE["r"], ROLE["day"] = role, day.isoformat()
+        await save_role()
+        role_badge.value = BADGE[role]
+        snack(ROLE_NAME[role] + ": режим включён до полуночи по Москве. Разработчик видит ID этого телефона, IP и время входа")
         page.update()
+
+    async def show_id():
+        pid = fmt_id(DEVICE["id"])
+
+        async def do_copy(e=None):
+            try:
+                await ft.Clipboard().set(pid)
+            except Exception:
+                pass
+
+        dlg = ft.AlertDialog(
+            bgcolor=P("field"), title=ft.Text("ID этого телефона", color=P("text")),
+            content=ft.Container(content=T(pid, "acc", 22, weight=ft.FontWeight.BOLD, selectable=True), padding=12, bgcolor=P("bg"), border_radius=10),
+            actions=[ft.TextButton(content="📋 Копировать", on_click=do_copy),
+                     ft.TextButton(content="Закрыть", on_click=lambda e: page.pop_dialog())])
+        page.show_dialog(dlg)
+
+    def is_special(q):
+        return parse_token(q) is not None or (q or "").strip().lower() == "!id"
+
+    async def special_input(q):
+        q = (q or "").strip()
+        if q.lower() == "!id":
+            ent.value = ""
+            try:
+                addr.value = ""
+            except Exception:
+                pass
+            await show_id()
+            page.update()
+            return True
+        if parse_token(q) is not None:
+            await unlock_from(q)
+            return True
+        return False
+
+    async def sync_role():
+        # при запуске и при открытии настроек: дата по интернету, бан
+        if cur_role() == "user":
+            return
+        day = await asyncio.to_thread(net_day)
+        dropped = day is not None and ROLE["day"] != day.isoformat()
+        resp = await asyncio.to_thread(report, "ping", ROLE["r"])
+        if resp and resp.get("banned"):
+            dropped = True
+        if dropped:
+            drop_role()
+            await save_role()
+            page.update()
 
     async def search_click(e=None):
         await run_search()
@@ -915,8 +1050,8 @@ def build_ui(page: ft.Page):
         text = (text or "").strip()
         if not text:
             return
-        if parse_token(text) is not None:
-            page.run_task(unlock_from, text)
+        if is_special(text):
+            page.run_task(special_input, text)
             return
         if text.startswith(("http://", "https://")):
             url = text
@@ -1196,8 +1331,7 @@ def build_ui(page: ft.Page):
         q = (ent.value or "").strip()
         if not q:
             return
-        if parse_token(q) is not None:
-            await unlock_from(q)
+        if await special_input(q):
             return
         if q not in HISTORY and not GHOST["on"]:
             HISTORY.insert(0, q)
@@ -1287,18 +1421,68 @@ def build_ui(page: ft.Page):
         role = cur_role()
         new_ui = []
         if role in ("admin", "tester"):
+            page.run_task(sync_role)
+
             async def do_exit_mode(e=None):
-                ROLE["r"], ROLE["day"] = "user", ""
+                drop_role()
                 await save_role()
-                role_badge.value = ""
                 back()
                 open_settings()
 
             new_ui = [sec("🧪 " + ROLE_NAME[role]),
                       T("Режим включён до полуночи по Москве, потом нужен новый пароль дня.", "sub", 12),
+                      T("ID этого телефона: " + fmt_id(DEVICE["id"]), "acc", 13, selectable=True),
+                      T("Разработчик видит ID телефона, IP и время входа в этот режим.", "sub", 11),
                       T("Новое в этой версии:", "text", 13, weight=ft.FontWeight.BOLD)] + \
-                     [T("• " + f, "sub", 12) for f in NEW_FEATURES] + \
-                     [BTN("Выйти из режима", do_exit_mode), ft.Divider(color=P("dim"))]
+                     [T("• " + f, "sub", 12) for f in NEW_FEATURES]
+            if role == "admin" and SERVER_URL:
+                key_f = ft.TextField(label="Ключ администратора (ADMIN_KEY)", value=HOLD.get("akey", ""), password=True, can_reveal_password=True,
+                                     color=P("text"), border_color=P("dim"))
+                lst = ft.Column([], spacing=8)
+                info = T("", "sub", 12)
+
+                def adm_row(d, now):
+                    banned = bool(d.get("banned"))
+                    fresh = (now - d.get("first", now)) < 86400000
+                    head = ("🚫 " if banned else "🟢 " if (now - d.get("last", 0)) < 900000 else "⚪ ") + fmt_id(d["id"]) + "  " + str(d.get("role", "?")) + ("  🆕" if fresh else "")
+                    body = "IP %s • был(а) %s • входов %s • %s" % (d.get("ip", "?"), fmt_ts(d.get("last", 0)), d.get("logins", 0), d.get("v", ""))
+
+                    async def toggle(e=None):
+                        await asyncio.to_thread(server_call, "POST", "/ban", {"d": d["id"], "on": not banned}, True)
+                        await adm_load()
+
+                    return ft.Container(content=ft.Column([
+                        T(head, "text", 13, weight=ft.FontWeight.BOLD), T(body, "sub", 11),
+                        BTN("Разбанить" if banned else "🚫 Забанить", toggle, "#16A34A" if banned else "#DC2626", "#FFFFFF")], spacing=4),
+                        padding=8, bgcolor=P("field"), border_radius=10)
+
+                async def adm_load(e=None):
+                    HOLD["akey"] = (key_f.value or "").strip()
+                    try:
+                        await HOLD["prefs"].set("tir_akey", HOLD["akey"])
+                    except Exception:
+                        pass
+                    info.value = "Загружаю..."
+                    page.update()
+                    data = await asyncio.to_thread(server_call, "GET", "/list", None, True)
+                    lst.controls.clear()
+                    if not data or "dev" not in data:
+                        info.value = "Не получилось: проверь ключ и адрес сервера (см. отчёт)"
+                        page.update()
+                        return
+                    now = data.get("now", 0)
+                    info.value = "Устройств в режимах: %d  (🟢 онлайн, ⚪ давно, 🚫 бан, 🆕 новый за сутки)" % len(data["dev"])
+                    for d in data["dev"]:
+                        lst.controls.append(adm_row(d, now))
+                    fails = data.get("fails", [])[:10]
+                    if fails:
+                        lst.controls.append(T("Неудачные попытки пароля (последние):", "text", 13, weight=ft.FontWeight.BOLD))
+                        for f in fails:
+                            lst.controls.append(T("%s • ID %s • IP %s" % (fmt_ts(f.get("t", 0)), fmt_id(f.get("d", "")), f.get("ip", "?")), "sub", 11))
+                    page.update()
+
+                new_ui += [sec("👥 Кто в режиме тестера"), key_f, BTN("Показать список", adm_load, "#3B82F6", "#FFFFFF"), info, lst]
+            new_ui += [BTN("Выйти из режима", do_exit_mode), ft.Divider(color=P("dim"))]
 
         show_tools = role in ("admin", "tester")
         tool_ui = [sec("Проверки"), BTN("🔬 Проверить JavaScript", go_test, "#3B82F6", "#FFFFFF"), ft.Divider(color=P("dim"))] if show_tools else []
@@ -1360,8 +1544,7 @@ def build_ui(page: ft.Page):
         q = (ent.value or "").strip()
         if not q:
             return
-        if parse_token(q) is not None:
-            await unlock_from(q)
+        if await special_input(q):
             return
         if q not in HISTORY and not GHOST["on"]:
             HISTORY.insert(0, q)
@@ -1417,6 +1600,7 @@ def build_ui(page: ft.Page):
 
     update_chips()
     update_bm()
+    page.run_task(sync_role)
 
 
 async def main(page: ft.Page):
@@ -1425,6 +1609,7 @@ async def main(page: ft.Page):
         HOLD["prefs"] = ft.SharedPreferences()
         log_versions()
         await load_role()
+        await load_device()
         await load_user_data("main")
         build_ui(page)
     except Exception:
