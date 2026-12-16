@@ -1,5 +1,5 @@
 import re, json, threading, asyncio, urllib.parse, traceback
-import os, time, hmac, hashlib, datetime, secrets
+import os, time, hmac, hashlib, datetime, secrets, base64
 import html as html_mod
 from itertools import zip_longest
 import requests, urllib3
@@ -27,11 +27,11 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v21.9"
+VERSION = "v22.0"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/21.9 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/22.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -52,19 +52,15 @@ JS_TEST_URL = "https://www.whatismybrowser.com/detect/is-javascript-enabled/"
 # video_ext: поисковик внутри Тира только для видеосайтов; web_search: для всех сайтов и запросов
 S = {"dark": True, "text": False, "video_ext": True, "web_search": True, "engine": "ddg", "adblock": True, "ua_chrome": False, "yt_chrome": False, "more_src": True}
 GHOST = {"on": False}
-USERS = []
-CUR_USER = {"name": None}
-FAILS = {"n": 0, "until": 0.0}
-UFAILS = {"n": 0, "until": 0.0}
-UNLOCK = {}
+ROLE = {"r": "user", "day": ""}
 ROLE_NAME = {"admin": "Разработчик", "tester": "Тестер", "user": "Пользователь"}
+BADGE = {"admin": "🛠 разраб.", "tester": "🧪 тестер", "user": ""}
 BUILD_SHA = "локально"
 BUILD_TIME = "—"
 NEW_FEATURES = [
-    "👪 Семейные аккаунты: у каждого свой логин и пароль",
-    "🧑‍💻 Роли: разработчик видит всё, тестер — почти всё, пользователь — просто браузер",
-    "🔒 Код дня для тестера: новое сначала видит только разработчик",
-    "🎲 Пароли теперь случайные: их никто не придумывает руками",
+    "🔑 Пароль дня: вставляется прямо в строку поиска, у обычного пользователя ничего не меняется",
+    "🧪 Режим тестера и режим разработчика с проверками и отчётом",
+    "🔐 В приложении только проверочный ключ: пароль может выписать только владелец секретного ключа",
 ]
 PAL = {
     True: dict(bg="#0F172A", field="#1E293B", text="#F8FAFC", sub="#94A3B8", link="#60A5FA", btn="#334155", acc="#38BDF8", dim="#64748B"),
@@ -405,89 +401,120 @@ def summarize_text(text, n=5):
     return {"points": [x[1] for x in pick], "keys": [w for w, _ in freq.most_common(8)], "words": total, "minutes": max(1, round(total / 180))}
 
 
-# ---------- Семейные аккаунты: логин+пароль, роли, код дня для новинок ----------
-ALPH = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-PW_ITERS = 200000
+# ---------- Пароль дня ----------
+# Обычный пользователь просто открывает Тир. Тестер или разработчик вставляет пароль дня в строку поиска.
+# В приложении лежит только ПУБЛИЧНЫЙ ключ: подделать пароль нельзя, выписать его может лишь тот,
+# у кого секретный ключ (скрипт gen_codes.py на телефоне разработчика). Пароль действует до полуночи по Москве.
+PUB_KEY = bytes.fromhex("77141b448b5803a4eb0abee15f015334671f9ce64d4bef54aa5eecaf63a6227e")
+_P = 2 ** 255 - 19
+_Q = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
 
 
-def pw_hash(password, salt_hex):
-    return hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), bytes.fromhex(salt_hex), PW_ITERS, 24).hex()
+def _ed_add(a, b):
+    A = (a[1] - a[0]) * (b[1] - b[0]) % _P
+    B = (a[1] + a[0]) * (b[1] + b[0]) % _P
+    C = 2 * a[3] * b[3] * _D % _P
+    D = 2 * a[2] * b[2] % _P
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return (E * F % _P, G * H % _P, F * G % _P, E * H % _P)
 
 
-def make_user_entry(username, display, password, role):
-    salt = os.urandom(16).hex()
-    return {"u": username.strip().lower(), "disp": (display or username).strip()[:30], "salt": salt, "hash": pw_hash(password, salt), "role": role}
+def _ed_mul(s, pt):
+    r = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            r = _ed_add(r, pt)
+        pt = _ed_add(pt, pt)
+        s >>= 1
+    return r
 
 
-def find_user(username):
-    uu = (username or "").strip().lower()
-    for u in USERS:
-        if u["u"] == uu:
-            return u
+def _ed_eq(a, b):
+    return (a[0] * b[2] - b[0] * a[2]) % _P == 0 and (a[1] * b[2] - b[1] * a[2]) % _P == 0
+
+
+def _recover_x(y, sign):
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x
+
+
+def _ed_decompress(b):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, x * y % _P)
+
+
+_GY = 4 * pow(5, _P - 2, _P) % _P
+_GX = _recover_x(_GY, 0)
+_G = (_GX, _GY, 1, _GX * _GY % _P)
+
+
+def ed_verify(pub, msg, sig):
+    try:
+        if len(pub) != 32 or len(sig) != 64:
+            return False
+        A, R = _ed_decompress(pub), _ed_decompress(sig[:32])
+        s = int.from_bytes(sig[32:], "little")
+        if A is None or R is None or s >= _Q:
+            return False
+        h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _Q
+        return _ed_eq(_ed_mul(s, _G), _ed_add(R, _ed_mul(h, A)))
+    except Exception:
+        return False
+
+
+def day_msk():
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date()
+
+
+def token_msg(role, day):
+    return ("tir|%s|%s" % (role, day.isoformat())).encode()
+
+
+def parse_token(text):
+    s = re.sub(r"[\s\-_.]", "", str(text or "")).upper()
+    if len(s) != 103 or not re.fullmatch(r"[A-Z2-7]+", s):
+        return None
+    try:
+        return base64.b32decode(s + "=")
+    except Exception:
+        return None
+
+
+def check_token(text):
+    sig = parse_token(text)
+    if sig is None:
+        return None
+    day = day_msk()
+    for role in ("admin", "tester"):
+        if ed_verify(PUB_KEY, token_msg(role, day), sig):
+            return role
     return None
 
 
-def check_password(entry, password):
-    if not entry:
-        return False
-    try:
-        return hmac.compare_digest(pw_hash(password, entry["salt"]), entry["hash"])
-    except Exception:
-        return False
-
-
-def valid_username(u):
-    return bool(re.fullmatch(r"[a-zа-яё0-9_]{2,20}", (u or "").strip().lower()))
-
-
-def admin_count():
-    return sum(1 for u in USERS if u["role"] == "admin")
-
-
-def cur_entry():
-    return find_user(CUR_USER["name"]) if CUR_USER["name"] else None
-
-
 def cur_role():
-    e = cur_entry()
-    return e["role"] if e else None
-
-
-# код дня: разработчик один раз придумывает фразу, сама фраза нигде не хранится,
-# приложение запоминает только производный ключ, а код на сегодня считает по нему заново
-def unlock_make_key(phrase):
-    return hashlib.pbkdf2_hmac("sha256", (phrase or "").encode("utf-8"), b"tir-unlock-v1", 100000, 32).hex()
-
-
-def unlock_day_code(key_hex, day):
-    mac = hmac.new(bytes.fromhex(key_hex), ("tir-unlock|" + day.isoformat()).encode(), hashlib.sha256).digest()
-    n = int.from_bytes(mac[:8], "big")
-    out = ""
-    for _ in range(10):
-        out += ALPH[n & 31]
-        n >>= 5
-    return out[:5] + "-" + out[5:]
-
-
-def unlock_norm_code(c):
-    c = re.sub(r"[\s-]", "", str(c or "").upper()).replace("O", "0").replace("I", "1").replace("L", "1")
-    return c[:5] + "-" + c[5:]
-
-
-def unlock_check(key_hex, code):
-    try:
-        return hmac.compare_digest(unlock_norm_code(code), unlock_day_code(key_hex, datetime.date.today()))
-    except Exception:
-        return False
-
-
-def gen_password():
-    # случайный, бессмысленный, но произносимый пароль: 3 слога + 3 цифры
-    cons, vow = "bcdfghjklmnpqrstvwxyz", "aeiou"
-    syl = lambda: secrets.choice(cons) + secrets.choice(vow)
-    word = "".join(syl() for _ in range(3))
-    digits = "".join(secrets.choice("0123456789") for _ in range(3))
-    return word + "-" + digits
+    if ROLE["r"] != "user" and ROLE["day"] != day_msk().isoformat():
+        ROLE["r"], ROLE["day"] = "user", ""
+    return ROLE["r"]
 
 
 def make_webview(url, on_start, on_end, on_err, on_progress, desktop=False):
@@ -514,35 +541,22 @@ def P(k):
     return PAL[S["dark"]].get(k, k)
 
 
-async def load_users():
+async def load_role():
     try:
-        raw = await HOLD["prefs"].get("tir_users_v1")
-        USERS[:] = json.loads(raw or "[]")
+        raw = await HOLD["prefs"].get("tir_role_v2")
+        d = json.loads(raw or "{}")
+        ROLE["r"], ROLE["day"] = d.get("r", "user"), d.get("day", "")
+        if ROLE["r"] not in ("admin", "tester", "user"):
+            ROLE["r"] = "user"
     except Exception as e:
-        rep("load_users: " + str(e)[:60])
+        rep("load_role: " + str(e)[:60])
 
 
-async def save_users():
+async def save_role():
     try:
-        await HOLD["prefs"].set("tir_users_v1", json.dumps(USERS))
+        await HOLD["prefs"].set("tir_role_v2", json.dumps(ROLE))
     except Exception as e:
-        rep("save_users: " + str(e)[:60])
-
-
-async def load_unlock():
-    try:
-        raw = await HOLD["prefs"].get("tir_unlock_v1")
-        UNLOCK.clear()
-        UNLOCK.update(json.loads(raw or "{}"))
-    except Exception as e:
-        rep("load_unlock: " + str(e)[:60])
-
-
-async def save_unlock():
-    try:
-        await HOLD["prefs"].set("tir_unlock_v1", json.dumps(UNLOCK))
-    except Exception as e:
-        rep("save_unlock: " + str(e)[:60])
+        rep("save_role: " + str(e)[:60])
 
 
 def default_S():
@@ -553,6 +567,12 @@ def default_S():
 async def load_user_data(username):
     try:
         raw = await HOLD["prefs"].get("tir_udata_" + username)
+        if not raw:
+            old = json.loads(await HOLD["prefs"].get("tir_users_v1") or "[]")
+            for u in old:
+                raw = await HOLD["prefs"].get("tir_udata_" + u.get("u", ""))
+                if raw:
+                    break
         d = json.loads(raw or "{}")
     except Exception as e:
         rep("load_user_data: " + str(e)[:60])
@@ -578,7 +598,7 @@ async def save_user_data(username):
 
 
 async def _save_cur_user_data():
-    await save_user_data(CUR_USER["name"])
+    await save_user_data("main")
 
 
 def save_state(page=None):
@@ -594,116 +614,6 @@ def T(text, c="text", size=13, **kw):
 
 def BTN(text, on_click, bg="btn", c="text", **kw):
     return ft.Button(content=text, on_click=on_click, style=ft.ButtonStyle(bgcolor=P(bg), color=P(c)), **kw)
-
-
-def show_auth(page: ft.Page):
-    page.title = "Браузер Тир " + VERSION
-    page.bgcolor = P("bg")
-    page.theme_mode = ft.ThemeMode.DARK if S.get("dark", True) else ft.ThemeMode.LIGHT
-    page.padding = ft.Padding.only(left=18, top=56, right=18, bottom=18)
-    del page.views[1:]
-    page.controls.clear()
-    msg = ft.Text("", size=13, color="#F87171")
-
-    def say(text, ok=False):
-        msg.value = text
-        msg.color = P("acc") if ok else "#F87171"
-        page.update()
-
-    async def finish_login(entry):
-        CUR_USER["name"] = entry["u"]
-        await load_user_data(entry["u"])
-        page.controls.clear()
-        build_ui(page)
-
-    async def do_copy_pwd(pwd):
-        try:
-            await ft.Clipboard().set(pwd)
-        except Exception:
-            pass
-
-    def make_copy_handler(pwd):
-        async def h(e=None):
-            await do_copy_pwd(pwd)
-        return h
-
-    def show_new_password_screen(entry, pwd):
-        page.controls.clear()
-        page.add(ft.Column([
-            T("🎯 Tir " + VERSION, "text", 20, weight=ft.FontWeight.BOLD),
-            T("Аккаунт создан. Пароль случайный и показывается только сейчас — сохрани его, потом его нигде не будет видно.", "sub", 13),
-            ft.Container(content=T(pwd, "acc", 24, weight=ft.FontWeight.BOLD, selectable=True), padding=18, bgcolor=P("field"), border_radius=14),
-            ft.Row([BTN("📋 Копировать", lambda e: page.run_task(make_copy_handler(pwd)), "btn", "text"),
-                    BTN("Я сохранил — войти", lambda e: page.run_task(lambda: finish_login(entry)), "#3B82F6", "#FFFFFF")]),
-        ], spacing=16, scroll=ft.ScrollMode.AUTO, expand=True))
-        page.update()
-
-    if not USERS:
-        disp = ft.TextField(label="Твоё имя", color=P("text"), border_color=P("dim"))
-        uname = ft.TextField(label="Логин (латиница/цифры, без пробелов)", color=P("text"), border_color=P("dim"))
-        busy = ft.ProgressRing(width=20, height=20, visible=False, color=P("acc"))
-
-        async def do_setup(e=None):
-            d, u = (disp.value or "").strip(), (uname.value or "").strip()
-            if not d:
-                say("Введи своё имя")
-                return
-            if not valid_username(u):
-                say("Логин: латиница, цифры, _, от 2 до 20 символов")
-                return
-            busy.visible = True
-            page.update()
-            pwd = gen_password()
-            entry = await asyncio.to_thread(make_user_entry, u, d, pwd, "admin")
-            busy.visible = False
-            USERS.append(entry)
-            await save_users()
-            show_new_password_screen(entry, pwd)
-
-        page.add(ft.Column([
-            T("🎯 Tir " + VERSION, "text", 20, weight=ft.FontWeight.BOLD),
-            T("Это первый запуск. Создай свой аккаунт разработчика — пароль сгенерируется сам. Остальных членов семьи ты добавишь потом в Настройках.", "sub", 13),
-            disp, uname, msg,
-            ft.Row([busy, BTN("Создать аккаунт разработчика", lambda e: page.run_task(do_setup), "#3B82F6", "#FFFFFF")]),
-        ], spacing=12, scroll=ft.ScrollMode.AUTO, expand=True))
-        page.update()
-        return
-
-    uname = ft.TextField(label="Логин", color=P("text"), border_color=P("dim"))
-    pw = ft.TextField(label="Пароль", password=True, can_reveal_password=True, color=P("text"), border_color=P("dim"))
-    busy = ft.ProgressRing(width=20, height=20, visible=False, color=P("acc"))
-
-    async def do_login(e=None):
-        now = time.time()
-        if FAILS["until"] > now:
-            say("Слишком много попыток. Подожди %d мин" % (int((FAILS["until"] - now) // 60) + 1))
-            return
-        entry = find_user(uname.value or "")
-        busy.visible = True
-        page.update()
-        ok = await asyncio.to_thread(check_password, entry, pw.value or "")
-        busy.visible = False
-        if ok:
-            FAILS["n"] = 0
-            await finish_login(entry)
-        else:
-            FAILS["n"] += 1
-            if FAILS["n"] >= 5:
-                FAILS["n"], FAILS["until"] = 0, now + 300
-                say("5 неверных попыток подряд. Вход закрыт на 5 минут")
-            else:
-                say("Неверный логин или пароль")
-
-    uname.on_submit = lambda e: page.run_task(do_login)
-    pw.on_submit = lambda e: page.run_task(do_login)
-
-    page.add(ft.Column([
-        T("🎯 Tir " + VERSION, "text", 20, weight=ft.FontWeight.BOLD),
-        T("Войди в свой аккаунт", "sub", 13),
-        uname, pw, msg,
-        ft.Row([busy, BTN("Войти", lambda e: page.run_task(do_login), "#3B82F6", "#FFFFFF")]),
-    ], spacing=12, scroll=ft.ScrollMode.AUTO, expand=True))
-    page.update()
 
 
 def build_ui(page: ft.Page):
@@ -726,12 +636,30 @@ def build_ui(page: ft.Page):
     ghost_btn = ft.IconButton(icon=ft.Icons.VISIBILITY_OFF, icon_color=(P("acc") if GHOST["on"] else P("sub")),
                               tooltip="Призрак: ничего не запоминать", on_click=lambda e: page.run_task(toggle_ghost))
 
+    role_badge = T(BADGE.get(cur_role(), ""), "acc", 12)
+
+    async def unlock_from(q):
+        role = await asyncio.to_thread(check_token, q)
+        ent.value = ""
+        try:
+            addr.value = ""
+        except Exception:
+            pass
+        if role:
+            ROLE["r"], ROLE["day"] = role, day_msk().isoformat()
+            await save_role()
+            role_badge.value = BADGE[role]
+            snack(ROLE_NAME[role] + ": режим включён до полуночи по Москве")
+        else:
+            snack("Пароль не подошёл или устарел")
+        page.update()
+
     async def search_click(e=None):
         await run_search()
 
     page.add(ft.Column([
         ft.Row([T("🎯 Tir " + VERSION, "text", 16, weight=ft.FontWeight.BOLD, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                T((cur_entry() or {}).get("disp", "")[:10], "sub", 12),
+                role_badge,
                 count_btn,
                 ghost_btn,
                 ft.IconButton(icon=ft.Icons.SETTINGS, icon_color=P("sub"), on_click=lambda e: open_settings())]),
@@ -986,6 +914,9 @@ def build_ui(page: ft.Page):
     def navigate(text):
         text = (text or "").strip()
         if not text:
+            return
+        if parse_token(text) is not None:
+            page.run_task(unlock_from, text)
             return
         if text.startswith(("http://", "https://")):
             url = text
@@ -1265,6 +1196,9 @@ def build_ui(page: ft.Page):
         q = (ent.value or "").strip()
         if not q:
             return
+        if parse_token(q) is not None:
+            await unlock_from(q)
+            return
         if q not in HISTORY and not GHOST["on"]:
             HISTORY.insert(0, q)
             save_state()
@@ -1349,216 +1283,22 @@ def build_ui(page: ft.Page):
         hist_items = [ft.TextButton(content=(t or get_domain(u))[:48], on_click=go_hist(u, t)) for t, u in VISITED[:15]]
         if not hist_items:
             hist_items = [T("Пока пусто", "sub", 13)]
-        # ---------- профиль и семейные аккаунты ----------
+        # ---------- режим тестера / разработчика (виден только после пароля дня) ----------
         role = cur_role()
-        me = cur_entry() or {"disp": "?", "u": "", "role": "user"}
-
-        async def do_logout(e=None):
-            await save_user_data(CUR_USER["name"])
-            CUR_USER["name"] = None
-            show_auth(page)
-
-        def show_password_popup(title, pwd):
-            async def do_copy(e=None):
-                try:
-                    await ft.Clipboard().set(pwd)
-                except Exception:
-                    pass
-
-            dlg = ft.AlertDialog(
-                bgcolor=P("field"), title=ft.Text(title, color=P("text")),
-                content=ft.Container(content=T(pwd, "acc", 20, weight=ft.FontWeight.BOLD, selectable=True), padding=12, bgcolor=P("bg"), border_radius=10),
-                actions=[ft.TextButton(content="📋 Копировать", on_click=lambda e: page.run_task(do_copy)),
-                         ft.TextButton(content="Закрыть", on_click=lambda e: page.pop_dialog())])
-            page.show_dialog(dlg)
-
-        old_pw = ft.TextField(label="Текущий пароль", password=True, can_reveal_password=True, color=P("text"), border_color=P("dim"))
-        pw_msg = ft.Text("", size=12, color="#F87171")
-
-        async def do_change_own_pw(e=None):
-            if not await asyncio.to_thread(check_password, me, old_pw.value or ""):
-                pw_msg.value = "Текущий пароль неверен"
-                pw_msg.color = "#F87171"
-                page.update()
-                return
-            pwd = gen_password()
-            salt = os.urandom(16).hex()
-            me["salt"], me["hash"] = salt, await asyncio.to_thread(pw_hash, pwd, salt)
-            await save_users()
-            show_password_popup("Твой новый пароль", pwd)
-
-        acc_ui = [
-            sec("🔐 Профиль"),
-            T("Вошли как %s — %s" % (me["disp"], ROLE_NAME.get(role, role)), "acc", 13),
-            old_pw, pw_msg,
-            BTN("Сгенерировать новый пароль", do_change_own_pw, "btn", "text"),
-            BTN("Сменить пользователя", lambda e: page.run_task(do_logout)),
-        ]
-
-        if role == "admin":
-            new_disp = ft.TextField(label="Имя", color=P("text"), border_color=P("dim"))
-            new_uname = ft.TextField(label="Логин (латиница/цифры)", color=P("text"), border_color=P("dim"))
-            new_role_grp = ft.RadioGroup(
-                content=ft.Column([ft.Radio(value="user", label="Пользователь"), ft.Radio(value="tester", label="Тестер"), ft.Radio(value="admin", label="Разработчик")]),
-                value="user")
-            add_msg = ft.Text("", size=12, color="#F87171")
-
-            async def do_add_user(e=None):
-                d, u = (new_disp.value or "").strip(), (new_uname.value or "").strip()
-                if not d:
-                    add_msg.value = "Введи имя"
-                elif not valid_username(u):
-                    add_msg.value = "Логин: латиница, цифры, _, от 2 до 20 символов"
-                elif find_user(u):
-                    add_msg.value = "Такой логин уже есть"
-                else:
-                    add_msg.value = ""
-                    pwd = gen_password()
-                    entry = await asyncio.to_thread(make_user_entry, u, d, pwd, new_role_grp.value or "user")
-                    USERS.append(entry)
-                    await save_users()
-                    back()
-                    open_settings()
-                    show_password_popup("Пароль для " + d, pwd)
-                    return
-                add_msg.color = "#F87171"
-                page.update()
-
-            def role_btn(u, r, label):
-                active = u["role"] == r
-
-                async def h():
-                    if u["u"] == CUR_USER["name"]:
-                        snack("Свою роль можно сменить только с другого аккаунта разработчика")
-                        return
-                    if u["role"] == "admin" and r != "admin" and admin_count() <= 1:
-                        snack("Нужен хотя бы один разработчик")
-                        return
-                    u["role"] = r
-                    await save_users()
-                    back()
-                    open_settings()
-                return ft.TextButton(content=T(label, "acc" if active else "sub", 12, weight=ft.FontWeight.BOLD if active else ft.FontWeight.NORMAL),
-                                     on_click=(lambda e, uu=u, rr=r, hh=h: page.run_task(hh)))
-
-            def make_reset_handler(u):
-                async def h(e=None):
-                    pwd = gen_password()
-                    salt = os.urandom(16).hex()
-                    u["salt"], u["hash"] = salt, await asyncio.to_thread(pw_hash, pwd, salt)
-                    await save_users()
-                    show_password_popup("Новый пароль для " + u["disp"], pwd)
-                return h
-
-            def make_delete_handler(u):
-                async def h(e=None):
-                    if u["u"] == CUR_USER["name"]:
-                        snack("Нельзя удалить самого себя")
-                        return
-                    if u["role"] == "admin" and admin_count() <= 1:
-                        snack("Нужен хотя бы один разработчик")
-                        return
-                    USERS.remove(u)
-                    await save_users()
-                    back()
-                    open_settings()
-                    snack("Аккаунт удалён")
-                return h
-
-            user_rows = []
-            for u in USERS:
-                user_rows.append(ft.Column([
-                    ft.Row([T("%s (%s)" % (u["disp"], u["u"]), "text", 13, expand=True),
-                            ft.IconButton(icon=ft.Icons.DELETE, icon_color=P("sub"), on_click=(lambda e, uu=u: page.run_task(make_delete_handler(uu))))],
-                           spacing=4),
-                    ft.Row([role_btn(u, "user", "Польз."), role_btn(u, "tester", "Тестер"), role_btn(u, "admin", "Разраб."),
-                            ft.TextButton(content="Новый пароль", on_click=(lambda e, uu=u: page.run_task(make_reset_handler(uu))))], spacing=2),
-                    ft.Divider(color=P("dim"), height=2),
-                ], spacing=2))
-
-            acc_ui += [sec("👪 Семья (управление)"),
-                       T("Пароль для нового аккаунта придумывать не нужно — он сгенерируется сам и покажется один раз тебе одному.", "sub", 11),
-                       new_disp, new_uname, new_role_grp, add_msg,
-                       BTN("Добавить аккаунт", do_add_user, "#3B82F6", "#FFFFFF"),
-                       ft.Divider(color=P("dim")),
-                       *user_rows]
-
-        elif role == "tester":
-            acc_ui += [sec("👪 Семья"), T("Список виден, управлять аккаунтами и паролями может только разработчик.", "sub", 12)]
-            for u in USERS:
-                acc_ui.append(T("• %s — %s" % (u["disp"], ROLE_NAME.get(u["role"], u["role"])), "sub", 13))
-
-        # ---------- код дня для новинок: разработчик видит сразу, тестер — по коду ----------
         new_ui = []
-        if role == "admin":
-            if not UNLOCK:
-                phrase_field = ft.TextField(label="Секретная фраза для кода дня (сама фраза не сохраняется)", password=True, can_reveal_password=True, color=P("text"), border_color=P("dim"))
+        if role in ("admin", "tester"):
+            async def do_exit_mode(e=None):
+                ROLE["r"], ROLE["day"] = "user", ""
+                await save_role()
+                role_badge.value = ""
+                back()
+                open_settings()
 
-                async def do_enable_unlock(e=None):
-                    if len(phrase_field.value or "") < 10:
-                        snack("Фраза должна быть от 10 символов")
-                        return
-                    key = await asyncio.to_thread(unlock_make_key, phrase_field.value)
-                    UNLOCK.clear()
-                    UNLOCK.update({"key": key, "seen": ""})
-                    await save_unlock()
-                    back()
-                    open_settings()
-
-                new_ui = [sec("🔒 Код дня для тестера"),
-                          T("Новое в версии сначала видишь только ты. Чтобы дать тестеру доступ, включи код дня и сообщи ему сегодняшний код устно или в сообщении.", "sub", 12),
-                          phrase_field, BTN("Включить код дня", do_enable_unlock, "#3B82F6", "#FFFFFF")]
-            else:
-                today_code = unlock_day_code(UNLOCK["key"], datetime.date.today())
-
-                async def do_change_phrase(e=None):
-                    UNLOCK.clear()
-                    await save_unlock()
-                    back()
-                    open_settings()
-
-                new_ui = [sec("🔒 Код дня для тестера"),
-                          T("Сегодняшний код: " + today_code, "acc", 15, weight=ft.FontWeight.BOLD),
-                          T("Код меняется каждую ночь. Дай его тестеру, чтобы он увидел новое.", "sub", 12),
-                          BTN("Сменить фразу (отменит текущий код)", do_change_phrase, "#DC2626", "#FFFFFF"),
-                          ft.Divider(color=P("dim")),
-                          T("Новое в этой версии:", "text", 13, weight=ft.FontWeight.BOLD)] + \
-                         [T("• " + f, "sub", 12) for f in NEW_FEATURES]
-        elif role == "tester":
-            today_iso = datetime.date.today().isoformat()
-            if not UNLOCK:
-                new_ui = [sec("🔒 Новое в этой версии"), T("Разработчик ещё не включил код дня.", "sub", 12)]
-            elif UNLOCK.get("seen") == today_iso:
-                new_ui = [sec("🔒 Новое в этой версии")] + [T("• " + f, "sub", 12) for f in NEW_FEATURES]
-            else:
-                ucode = ft.TextField(label="Код дня (XXXXX-XXXXX)", color=P("text"), border_color=P("dim"))
-                umsg = ft.Text("", size=12, color="#F87171")
-
-                async def do_unlock(e=None):
-                    now = time.time()
-                    if UFAILS.get("until", 0) > now:
-                        umsg.value = "Слишком много попыток. Подожди %d мин" % (int((UFAILS["until"] - now) // 60) + 1)
-                        umsg.color = "#F87171"
-                        page.update()
-                        return
-                    if await asyncio.to_thread(unlock_check, UNLOCK["key"], ucode.value or ""):
-                        UFAILS["n"] = 0
-                        UNLOCK["seen"] = today_iso
-                        await save_unlock()
-                        back()
-                        open_settings()
-                    else:
-                        UFAILS["n"] = UFAILS.get("n", 0) + 1
-                        if UFAILS["n"] >= 5:
-                            UFAILS["n"], UFAILS["until"] = 0, now + 300
-                            umsg.value = "5 неверных кодов подряд. Подожди 5 минут"
-                        else:
-                            umsg.value = "Неверный код"
-                        umsg.color = "#F87171"
-                        page.update()
-
-                new_ui = [sec("🔒 Новое в этой версии"), T("Спроси код дня у разработчика.", "sub", 12), ucode, umsg,
-                          BTN("Показать", do_unlock, "#3B82F6", "#FFFFFF")]
+            new_ui = [sec("🧪 " + ROLE_NAME[role]),
+                      T("Режим включён до полуночи по Москве, потом нужен новый пароль дня.", "sub", 12),
+                      T("Новое в этой версии:", "text", 13, weight=ft.FontWeight.BOLD)] + \
+                     [T("• " + f, "sub", 12) for f in NEW_FEATURES] + \
+                     [BTN("Выйти из режима", do_exit_mode), ft.Divider(color=P("dim"))]
 
         show_tools = role in ("admin", "tester")
         tool_ui = [sec("Проверки"), BTN("🔬 Проверить JavaScript", go_test, "#3B82F6", "#FFFFFF"), ft.Divider(color=P("dim"))] if show_tools else []
@@ -1589,10 +1329,7 @@ def build_ui(page: ft.Page):
             sec("Закладки"),
             ft.Column(bm_items, spacing=0),
             ft.Divider(color=P("dim")),
-            *acc_ui,
-            ft.Divider(color=P("dim")),
             *new_ui,
-            ft.Divider(color=P("dim")),
             *tool_ui,
             sec("История"),
             ft.Column(hist_items, spacing=0),
@@ -1622,6 +1359,9 @@ def build_ui(page: ft.Page):
     async def run_search(e=None):
         q = (ent.value or "").strip()
         if not q:
+            return
+        if parse_token(q) is not None:
+            await unlock_from(q)
             return
         if q not in HISTORY and not GHOST["on"]:
             HISTORY.insert(0, q)
@@ -1684,9 +1424,9 @@ async def main(page: ft.Page):
         HOLD["page"] = page
         HOLD["prefs"] = ft.SharedPreferences()
         log_versions()
-        await load_users()
-        await load_unlock()
-        show_auth(page)
+        await load_role()
+        await load_user_data("main")
+        build_ui(page)
     except Exception:
         page.controls.clear()
         page.add(ft.Text("Ошибка запуска:\n\n" + traceback.format_exc(), color="#F87171", size=12, selectable=True))
