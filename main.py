@@ -28,13 +28,14 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v22.1"
-# Адрес твоего сервера (Cloudflare Worker), например "https://tir-reg.твоё-имя.workers.dev". Пусто = без слежения и банов.
-SERVER_URL="https://tir-reg.roblox-998.workers.dev"
+VERSION = "v23.0"
+# Адрес твоего сервера (Cloudflare Worker), например "https://tir-reg.твоё-имя.workers.dev".
+# Без него пароль дня и режимы тестера/разработчика не работают.
+SERVER_URL = ""
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/22.1 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/23.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -408,112 +409,28 @@ def summarize_text(text, n=5):
 
 # ---------- Пароль дня ----------
 # Обычный пользователь просто открывает Тир. Тестер или разработчик вставляет пароль дня в строку поиска.
-# В приложении лежит только ПУБЛИЧНЫЙ ключ: подделать пароль нельзя, выписать его может лишь тот,
-# у кого секретный ключ (скрипт gen_codes.py на телефоне разработчика). Пароль действует до полуночи по Москве
-# и подходит только к тому телефону, для которого выписан.
-PUB_KEY = bytes.fromhex("77141b448b5803a4eb0abee15f015334671f9ce64d4bef54aa5eecaf63a6227e")
-_P = 2 ** 255 - 19
-_Q = 2 ** 252 + 27742317777372353535851937790883648493
-_D = (-121665 * pow(121666, _P - 2, _P)) % _P
-_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+# Проверка пароля целиком идёт на сервере: в самом Тире нет ни ключа, ни алгоритма проверки,
+# их негде вырезать из кода приложения. Пароль действует до полуночи по Москве и только на том
+# телефоне, для которого выписан.
 
 
-def _ed_add(a, b):
-    A = (a[1] - a[0]) * (b[1] - b[0]) % _P
-    B = (a[1] + a[0]) * (b[1] + b[0]) % _P
-    C = 2 * a[3] * b[3] * _D % _P
-    D = 2 * a[2] * b[2] % _P
-    E, F, G, H = B - A, D - C, D + C, B + A
-    return (E * F % _P, G * H % _P, F * G % _P, E * H % _P)
-
-
-def _ed_mul(s, pt):
-    r = (0, 1, 1, 0)
-    while s > 0:
-        if s & 1:
-            r = _ed_add(r, pt)
-        pt = _ed_add(pt, pt)
-        s >>= 1
-    return r
-
-
-def _ed_eq(a, b):
-    return (a[0] * b[2] - b[0] * a[2]) % _P == 0 and (a[1] * b[2] - b[1] * a[2]) % _P == 0
-
-
-def _recover_x(y, sign):
-    if y >= _P:
-        return None
-    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
-    if x2 == 0:
-        return None if sign else 0
-    x = pow(x2, (_P + 3) // 8, _P)
-    if (x * x - x2) % _P:
-        x = x * _SQRT_M1 % _P
-    if (x * x - x2) % _P:
-        return None
-    if (x & 1) != sign:
-        x = _P - x
-    return x
-
-
-def _ed_decompress(b):
-    if len(b) != 32:
-        return None
-    y = int.from_bytes(b, "little")
-    sign = y >> 255
-    y &= (1 << 255) - 1
-    x = _recover_x(y, sign)
-    if x is None:
-        return None
-    return (x, y, 1, x * y % _P)
-
-
-_GY = 4 * pow(5, _P - 2, _P) % _P
-_GX = _recover_x(_GY, 0)
-_G = (_GX, _GY, 1, _GX * _GY % _P)
-
-
-def ed_verify(pub, msg, sig):
-    try:
-        if len(pub) != 32 or len(sig) != 64:
-            return False
-        A, R = _ed_decompress(pub), _ed_decompress(sig[:32])
-        s = int.from_bytes(sig[32:], "little")
-        if A is None or R is None or s >= _Q:
-            return False
-        h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _Q
-        return _ed_eq(_ed_mul(s, _G), _ed_add(R, _ed_mul(h, A)))
-    except Exception:
-        return False
-
-
-def day_msk():
-    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date()
-
-
-def token_msg(role, day, device):
-    return ("tir|%s|%s|%s" % (role, day.isoformat(), device)).encode()
-
-
-def parse_token(text):
+def looks_like_token(text):
+    # только проверка формата (длина/алфавит), не крипто: экономит лишний запрос на явный мусор
     s = re.sub(r"[\s\-_.]", "", str(text or "")).upper()
-    if len(s) != 103 or not re.fullmatch(r"[A-Z2-7]+", s):
-        return None
+    return len(s) == 103 and bool(re.fullmatch(r"[A-Z2-7]+", s))
+
+
+def own_hash():
+    # контрольная сумма собственного файла: если кто-то вырезал проверку, сумма изменится
     try:
-        return base64.b32decode(s + "=")
-    except Exception:
-        return None
+        with open(__file__, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except Exception as e:
+        rep("own_hash: " + str(e)[:60])
+        return ""
 
 
-def check_token(text, day, device):
-    sig = parse_token(text)
-    if sig is None or day is None or not device:
-        return None
-    for role in ("admin", "tester"):
-        if ed_verify(PUB_KEY, token_msg(role, day, device), sig):
-            return role
-    return None
+HASH = own_hash()
 
 
 def new_device_id():
@@ -542,12 +459,19 @@ def net_day():
     return None
 
 
+def day_msk():
+    d = net_day()
+    if d is not None:
+        return d
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date()
+
+
 def server_call(method, path, body=None, admin=False):
     # связь со своим сервером; сертификат проверяется (admin-ключ нельзя отдавать по непроверенному каналу)
     if not SERVER_URL:
         return None
     try:
-        hd = {"User-Agent": "TirBrowser/22.1"}
+        hd = {"User-Agent": "TirBrowser/23.0"}
         if admin:
             hd["X-Admin-Key"] = HOLD.get("akey", "")
         r = SESSION.request(method, SERVER_URL.rstrip("/") + path, json=body, headers=hd, timeout=(4.0, 8.0))
@@ -557,8 +481,38 @@ def server_call(method, path, body=None, admin=False):
         return None
 
 
-def report(kind, role=""):
-    return server_call("POST", "/event", {"d": DEVICE["id"], "kind": kind, "role": role, "v": VERSION})
+def _on_server_answer(resp):
+    # общая обработка ответа сервера: бан или подмена кода — тихо и из разных мест (замаскировано под обычные сетевые отчёты)
+    if isinstance(resp, dict) and resp.get("k") is False:
+        self_destruct()
+    return resp
+
+
+def report(kind):
+    return _on_server_answer(server_call("POST", "/event", {"d": DEVICE["id"], "kind": kind, "v": VERSION, "h": HASH}))
+
+
+def server_verify(q):
+    return _on_server_answer(server_call("POST", "/verify", {"d": DEVICE["id"], "q": q, "v": VERSION, "h": HASH}))
+
+
+def self_destruct():
+    # код подменён: стираем свои сохранённые данные и, если получится, сам файл кода. Чужое не трогаем.
+    try:
+        if HOLD.get("prefs") is not None:
+            for k in ("tir_role_v2", "tir_device_v1", "tir_udata_main", "tir_users_v1", "tir_akey"):
+                try:
+                    HOLD["prefs"].remove_sync(k) if hasattr(HOLD["prefs"], "remove_sync") else None
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        if __file__ and os.path.isfile(__file__):
+            os.remove(__file__)
+    except Exception:
+        pass
+    os._exit(1)
 
 
 def fmt_ts(ms):
@@ -720,21 +674,17 @@ def build_ui(page: ft.Page):
             addr.value = ""
         except Exception:
             pass
+        if not SERVER_URL:
+            snack("Сервер не настроен, пароль проверить негде")
+            return
         snack("Проверяю пароль...")
-        day = await asyncio.to_thread(net_day)
-        if day is None:
-            snack("Нет интернета: не получилось проверить пароль")
-            return
-        role = await asyncio.to_thread(check_token, q, day, DEVICE["id"])
+        resp = await asyncio.to_thread(server_verify, q)
+        role = resp.get("role") if resp else None
         if not role:
-            await asyncio.to_thread(report, "fail")
-            snack("Пароль не подошёл: он устарел или выписан для другого телефона")
+            snack("Пароль не подошёл: он устарел, выписан для другого телефона, или доступ закрыт")
             return
-        resp = await asyncio.to_thread(report, "login", role)
-        if resp and resp.get("banned"):
-            snack("Доступ закрыт разработчиком")
-            return
-        ROLE["r"], ROLE["day"] = role, day.isoformat()
+        day = await asyncio.to_thread(net_day)
+        ROLE["r"], ROLE["day"] = role, (day or datetime.date.today()).isoformat()
         await save_role()
         role_badge.value = BADGE[role]
         snack(ROLE_NAME[role] + ": режим включён до полуночи по Москве. Разработчик видит ID этого телефона, IP и время входа")
@@ -757,7 +707,7 @@ def build_ui(page: ft.Page):
         page.show_dialog(dlg)
 
     def is_special(q):
-        return parse_token(q) is not None or (q or "").strip().lower() == "!id"
+        return looks_like_token(q) or (q or "").strip().lower() == "!id"
 
     async def special_input(q):
         q = (q or "").strip()
@@ -770,18 +720,18 @@ def build_ui(page: ft.Page):
             await show_id()
             page.update()
             return True
-        if parse_token(q) is not None:
+        if looks_like_token(q):
             await unlock_from(q)
             return True
         return False
 
     async def sync_role():
-        # при запуске и при открытии настроек: дата по интернету, бан
+        # при запуске и при открытии настроек: дата по интернету, бан, незаметная проверка целостности
         if cur_role() == "user":
             return
         day = await asyncio.to_thread(net_day)
         dropped = day is not None and ROLE["day"] != day.isoformat()
-        resp = await asyncio.to_thread(report, "ping", ROLE["r"])
+        resp = await asyncio.to_thread(report, "ping")
         if resp and resp.get("banned"):
             dropped = True
         if dropped:
@@ -1441,6 +1391,15 @@ def build_ui(page: ft.Page):
                 lst = ft.Column([], spacing=8)
                 info = T("", "sub", 12)
 
+                async def set_canon(e=None):
+                    HOLD["akey"] = (key_f.value or "").strip()
+                    try:
+                        await HOLD["prefs"].set("tir_akey", HOLD["akey"])
+                    except Exception:
+                        pass
+                    r = await asyncio.to_thread(server_call, "POST", "/sethash", {"v": VERSION, "h": HASH}, True)
+                    snack("Эталон обновлён" if r else "Не получилось: проверь ключ")
+
                 def adm_row(d, now):
                     banned = bool(d.get("banned"))
                     fresh = (now - d.get("first", now)) < 86400000
@@ -1481,7 +1440,11 @@ def build_ui(page: ft.Page):
                             lst.controls.append(T("%s • ID %s • IP %s" % (fmt_ts(f.get("t", 0)), fmt_id(f.get("d", "")), f.get("ip", "?")), "sub", 11))
                     page.update()
 
-                new_ui += [sec("👥 Кто в режиме тестера"), key_f, BTN("Показать список", adm_load, "#3B82F6", "#FFFFFF"), info, lst]
+                new_ui += [sec("🔒 Защита кода"),
+                           T("Хеш этой сборки: " + HASH[:16] + "…", "sub", 11, selectable=True),
+                           T("Жми эту кнопку после КАЖДОЙ новой сборки, которую выложил на GitHub — сервер запомнит её как настоящую. Если у кого-то код окажется другим, Тир у него сотрёт свои данные.", "sub", 11),
+                           BTN("✅ Эта сборка — эталон", set_canon, "#16A34A", "#FFFFFF"),
+                           sec("👥 Кто в режиме тестера"), key_f, BTN("Показать список", adm_load, "#3B82F6", "#FFFFFF"), info, lst]
             new_ui += [BTN("Выйти из режима", do_exit_mode), ft.Divider(color=P("dim"))]
 
         show_tools = role in ("admin", "tester")
