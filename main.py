@@ -28,14 +28,14 @@ except Exception as e:
 
 SESSION = requests.Session()
 SESSION.trust_env = False
-VERSION = "v23.0"
+VERSION = "v23.1"
 # Адрес твоего сервера (Cloudflare Worker), например "https://tir-reg.твоё-имя.workers.dev".
 # Без него пароль дня и режимы тестера/разработчика не работают.
-SERVER_URL = "https://tir-reg.roblox-998.workers.dev"
+SERVER_URL = ""
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 H_WEB = {"User-Agent": UA_MOBILE}
-H_API = {"User-Agent": "TirBrowser/23.0 (https://github.com/hascer12/tir)", "Accept": "application/json"}
+H_API = {"User-Agent": "TirBrowser/23.1 (https://github.com/hascer12/tir)", "Accept": "application/json"}
 STOP_Q = ("когда", "где", "кто", "что", "как", "почему", "сколько", "какой", "какая", "какие", "родился", "возраст", "лет", "такое", "это", "ли", "в", "на", "по", "о")
 AD_WORDS = ("реклама", "спонсор", "купить", "скидка", "казино", "ставки", "an.yandex", "doubleclick", "cookie", "войти", "регистрация")
 VIDEO_WORDS = ("рутуб", "рутьюб", "rutube", "ютуб", "ютьюб", "youtube", "youtu", "вк видео", "vk video", "vkvideo", "ok.ru", "видео")
@@ -471,7 +471,7 @@ def server_call(method, path, body=None, admin=False):
     if not SERVER_URL:
         return None
     try:
-        hd = {"User-Agent": "TirBrowser/23.0"}
+        hd = {"User-Agent": "TirBrowser/23.1"}
         if admin:
             hd["X-Admin-Key"] = HOLD.get("akey", "")
         r = SESSION.request(method, SERVER_URL.rstrip("/") + path, json=body, headers=hd, timeout=(4.0, 8.0))
@@ -490,6 +490,12 @@ def _on_server_answer(resp):
 
 def report(kind):
     return _on_server_answer(server_call("POST", "/event", {"d": DEVICE["id"], "kind": kind, "v": VERSION, "h": HASH}))
+
+
+def report_visit():
+    # анонимная отметка "кто-то открыл Тир" — для обычных пользователей тоже, без пароля и без привязки к роли.
+    # Нужна только чтобы считать "сколько всего открывали" и "сколько сейчас". Никаких данных, кроме случайного ID, не шлёт.
+    server_call("POST", "/visit", {"d": DEVICE["id"]})
 
 
 def server_verify(q):
@@ -1440,6 +1446,24 @@ def build_ui(page: ft.Page):
                             lst.controls.append(T("%s • ID %s • IP %s" % (fmt_ts(f.get("t", 0)), fmt_id(f.get("d", "")), f.get("ip", "?")), "sub", 11))
                     page.update()
 
+                async def load_stats():
+                    HOLD["akey"] = (key_f.value or "").strip()
+                    try:
+                        await HOLD["prefs"].set("tir_akey", HOLD["akey"])
+                    except Exception:
+                        pass
+                    data = await asyncio.to_thread(server_call, "GET", "/stats", None, True)
+                    if not data:
+                        stats_lbl.value = "Не получилось: проверь ключ"
+                    else:
+                        warn = " (достигнут потолок, старые записи вытесняются)" if data.get("capped") else ""
+                        stats_lbl.value = "Всего хоть раз открывали Тир: %d. Сейчас (за последние 5 мин): %d%s" % (data.get("total", 0), data.get("online", 0), warn)
+                    page.update()
+
+                stats_lbl = T("", "acc", 13)
+                new_ui += [sec("📊 Сколько человек пользуется"),
+                           T("Считает всех, даже без пароля — анонимно, только случайный ID телефона.", "sub", 11),
+                           BTN("Обновить счётчик", load_stats, "#3B82F6", "#FFFFFF"), stats_lbl]
                 new_ui += [sec("🔒 Защита кода"),
                            T("Хеш этой сборки: " + HASH[:16] + "…", "sub", 11, selectable=True),
                            T("Жми эту кнопку после КАЖДОЙ новой сборки, которую выложил на GitHub — сервер запомнит её как настоящую. Если у кого-то код окажется другим, Тир у него сотрёт свои данные.", "sub", 11),
@@ -1574,6 +1598,7 @@ async def main(page: ft.Page):
         await load_role()
         await load_device()
         await load_user_data("main")
+        asyncio.get_event_loop().run_in_executor(None, report_visit)
         build_ui(page)
     except Exception:
         page.controls.clear()
